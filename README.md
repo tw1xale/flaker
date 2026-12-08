@@ -121,20 +121,20 @@ nix run github:tw1xale/flaker
 All system administration actions are categorized into clean submenus:
 
 ### 🔨 Updates
-- **Rebuild System (`rebuild switch`)**: Checks for uncommitted changes, prompts for a commit message (with sensible default), commits, builds, switches configuration, and pushes to remote.
+- **Rebuild System (`rebuild switch`)**: Checks for uncommitted changes, prompts for a commit message (with sensible default), stages changes, test-builds, commits only after a successful build, switches configuration, and pushes to remote.
 - **Update Lockfile (`flake update`)**: Updates `flake.lock`, commits only the lockfile, and pushes to remote.
-- **Full Cycle (`update + switch`)**: Runs `flake update`, commits pending changes, rebuilds & activates the new generation, and pushes to remote.
+- **Full Cycle (`update + switch`)**: Runs `flake update`, test-builds, commits only `flake.lock` (other edits stay untouched), activates the new generation, and pushes to remote.
 - **Test Build**: Executes `nixos-rebuild build` to verify configuration compilation without activating it on the running system.
 
 ### 🧹 Maintenance
-- **Clean Garbage & Optimize Store**: Three-step cleanup (`nix-collect-garbage -d` → `nix-store --gc` → `nix-store --optimise`). *Requires confirmation.*
+- **Clean Garbage & Optimize Store**: Two-step cleanup (`nix-collect-garbage -d`, or `--delete-older-than <age>` when `general.gc_delete_older_than` is set → `nix-store --optimise`). *Requires confirmation.*
 - **System Generations History**: Inspects all system generations in an interactive, scrollable pager.
 
 ### 📜 Git & History
 - **Show Working Changes (Git Diff)**: Integrated scrollable diff viewer with syntax highlighting (green for additions, red for deletions, mauve for hunk headers).
 - **Restore File or Patch (`git checkout <hash> -- <file>`)**: Interactive commit selector → select specific modified file with live file diff preview (or all files) → choose between restoring the full file or interactively restoring lines/hunks (`git checkout -p`) → optional commit & switch or keep in working tree.
-- **Hard Reset Rollback (`git reset --hard`)**: Interactive commit selector with live side-by-side diff preview → safety warning modal → hard reset → force push → switch system. *Requires confirmation.*
-- **Soft Revert Rollback (`git checkout <hash> -- .`)**: Interactive commit selector with live side-by-side diff preview → restores tree state → records a new commit → pushes and switches system.
+- **Hard Reset Rollback (`git reset --hard`)**: Interactive commit selector with live side-by-side diff preview → safety warning modal (shows the repository root and the force push) → hard reset of the whole repository, refused while it has uncommitted changes → switch system → force push. *Requires confirmation.*
+- **Soft Revert Rollback (`git checkout <hash> -- .`)**: Interactive commit selector with live side-by-side diff preview → restores tree state → test-builds → records a new commit → switches system and pushes.
 - **Trim History (`git reset --soft`)**: Interactive commit selector with live side-by-side diff preview → squashes commit history back to target commit while preserving working tree files → force push. *Requires confirmation.*
 
 ---
@@ -175,6 +175,10 @@ flake_dir = ""
 # Explicit flake target (leave empty for automatic detection)
 # Examples: "/etc/nixos#hostname", "~/dotfiles#my-user"
 flake_target = ""
+
+# Keep generations newer than this age during cleanup (e.g. "14d").
+# Leave empty to delete every generation except the current one.
+gc_delete_older_than = ""
 
 [theme]
 # Color palette. Available built-in options:

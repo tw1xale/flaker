@@ -3,29 +3,38 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
   };
 
-  outputs = { self, nixpkgs, flake-utils }:
+  outputs =
+    { self, nixpkgs }:
     let
+      lib = nixpkgs.lib;
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "x86_64-darwin"
+        "aarch64-darwin"
+      ];
+      forAllSystems = f: lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
+      cargoToml = lib.importTOML ./Cargo.toml;
+
       # Overlay for consuming flaker as pkgs.flaker in other flakes
       overlay = final: prev: {
-        flaker = self.packages.${final.system}.default;
+        flaker = self.packages.${final.stdenv.hostPlatform.system}.default;
       };
-    in
-    {
-      overlays.default = overlay;
-    } //
-    flake-utils.lib.eachDefaultSystem (system:
-      let
-        pkgs = import nixpkgs { inherit system; };
-        flakerPkg = pkgs.rustPlatform.buildRustPackage {
-          pname = "flaker";
-          version = "0.2.0";
+
+      mkFlaker =
+        pkgs:
+        pkgs.rustPlatform.buildRustPackage {
+          pname = cargoToml.package.name;
+          version = cargoToml.package.version;
           src = pkgs.lib.cleanSourceWith {
             src = self;
-            filter = path: type:
-              let baseName = baseNameOf (toString path); in
+            filter =
+              path: type:
+              let
+                baseName = baseNameOf (toString path);
+              in
               !(pkgs.lib.hasPrefix "." baseName)
               && baseName != "target"
               && baseName != "assets"
@@ -59,14 +68,27 @@
             maintainers = [ ];
           };
         };
-      in
-      {
-        packages = {
+    in
+    {
+      overlays.default = overlay;
+
+      packages = forAllSystems (
+        system: pkgs:
+        let
+          flakerPkg = mkFlaker pkgs;
+        in
+        {
           default = flakerPkg;
           flaker = flakerPkg;
-        };
+        }
+      );
 
-        apps = {
+      apps = forAllSystems (
+        system: pkgs:
+        let
+          flakerPkg = self.packages.${system}.default;
+        in
+        {
           default = {
             type = "app";
             program = "${flakerPkg}/bin/flaker";
@@ -77,23 +99,28 @@
             program = "${flakerPkg}/bin/flaker";
             meta = flakerPkg.meta;
           };
-        };
+        }
+      );
 
-        devShells.default = pkgs.mkShell {
-          packages = with pkgs; [
-            cargo
-            rustc
-            rust-analyzer
-            clippy
-            rustfmt
-            pkg-config
-            git
-            nix
-          ];
+      devShells = forAllSystems (
+        system: pkgs: {
+          default = pkgs.mkShell {
+            packages = with pkgs; [
+              cargo
+              rustc
+              rust-analyzer
+              clippy
+              rustfmt
+              pkg-config
+              git
+              nix
+            ];
 
-          RUST_SRC_PATH = "${pkgs.rust.packages.stable.rustPlatform.rustLibSrc}";
-        };
+            RUST_SRC_PATH = "${pkgs.rust.packages.stable.rustPlatform.rustLibSrc}";
+          };
+        }
+      );
 
-        formatter = pkgs.nixfmt;
-      });
+      formatter = forAllSystems (system: pkgs: pkgs.nixfmt);
+    };
 }

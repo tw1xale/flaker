@@ -11,6 +11,20 @@ pub struct GeneralConfig {
 
     #[serde(default)]
     pub flake_target: String,
+
+    /// Generations newer than this age survive garbage collection (e.g. "14d").
+    /// Empty deletes every generation except the current one.
+    #[serde(default)]
+    pub gc_delete_older_than: String,
+}
+
+impl GeneralConfig {
+    /// Accept only the `<days>d` form understood by `nix-collect-garbage`.
+    pub fn gc_retention(&self) -> Option<&str> {
+        let value = self.gc_delete_older_than.trim();
+        let days = value.strip_suffix('d')?;
+        (!days.is_empty() && days.bytes().all(|b| b.is_ascii_digit())).then_some(value)
+    }
 }
 
 /// Custom color palette definition for user-defined themes.
@@ -522,6 +536,10 @@ flake_dir = ""
 # Examples: "/etc/nixos#hostname", "~/dotfiles#my-user"
 flake_target = ""
 
+# Keep generations newer than this age during cleanup (e.g. "14d").
+# Leave empty to delete every generation except the current one.
+gc_delete_older_than = ""
+
 [theme]
 # Color palette. Available built-in options:
 # "mocha" (default), "macchiato", "frappe", "latte",
@@ -797,5 +815,17 @@ mod tests {
             cfg.theme.palettes["another_theme"].border.as_deref(),
             Some("#123456")
         );
+    }
+
+    #[test]
+    fn gc_retention_accepts_only_day_ages() {
+        let mut general = GeneralConfig::default();
+        assert_eq!(general.gc_retention(), None);
+        general.gc_delete_older_than = " 14d ".to_string();
+        assert_eq!(general.gc_retention(), Some("14d"));
+        for invalid in ["d", "14", "14h", "-1d", "1 4d", "14d; rm"] {
+            general.gc_delete_older_than = invalid.to_string();
+            assert_eq!(general.gc_retention(), None, "{invalid}");
+        }
     }
 }

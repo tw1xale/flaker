@@ -720,9 +720,7 @@ mod tests {
 
     #[test]
     fn test_standalone_palette_files() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("flaker_test_palettes_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        let temp_dir = crate::test_support::TempDir::new();
 
         // 1. Direct flat format
         let flat_file = temp_dir.join("matrix.toml");
@@ -769,8 +767,6 @@ border = "#ff0000"
         let t = Theme::from_config(&config);
         assert_eq!(t.border, Color::Rgb(0, 255, 0));
         assert_eq!(t.header_title, Color::Green);
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

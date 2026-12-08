@@ -341,6 +341,17 @@ pub fn detect_flake_context(config: &Config) -> Result<FlakeContext> {
 /// Trust only the repository explicitly selected by the user, for this command.
 /// Child Git processes inside Nix receive the same scoped setting, including sudo.
 pub fn make_cmd(program: &str, dir: &Path, needs_sudo: bool) -> Command {
+    make_cmd_with_config(program, dir, needs_sudo, &[])
+}
+
+/// Like [`make_cmd`], with extra Git configuration for privileged Git commands.
+/// Under sudo the user's SSH agent is forwarded so pushes use the user's keys.
+pub fn make_cmd_with_config(
+    program: &str,
+    dir: &Path,
+    needs_sudo: bool,
+    extra_config: &[(&str, String)],
+) -> Command {
     let repository = dir.canonicalize().ok().and_then(|path| {
         path.ancestors()
             .find(|ancestor| ancestor.join(".git").exists())
@@ -348,17 +359,23 @@ pub fn make_cmd(program: &str, dir: &Path, needs_sudo: bool) -> Command {
     });
     let mut command = if needs_sudo {
         let mut command = Command::new("sudo");
+        command.arg("env");
+        if let Some(socket) = std::env::var_os("SSH_AUTH_SOCK") {
+            let mut assignment = std::ffi::OsString::from("SSH_AUTH_SOCK=");
+            assignment.push(socket);
+            command.arg(assignment);
+        }
         if let Some(root) = &repository {
-            command.args([
-                "env",
-                "GIT_CONFIG_COUNT=2",
-                "GIT_CONFIG_KEY_0=safe.directory",
-            ]);
-            command.arg(format!("GIT_CONFIG_VALUE_0={}", root.display()));
-            command.args([
-                "GIT_CONFIG_KEY_1=core.hooksPath",
-                "GIT_CONFIG_VALUE_1=/dev/null",
-            ]);
+            let mut entries: Vec<(&str, String)> = vec![
+                ("safe.directory", root.display().to_string()),
+                ("core.hooksPath", "/dev/null".to_string()),
+            ];
+            entries.extend(extra_config.iter().cloned());
+            command.arg(format!("GIT_CONFIG_COUNT={}", entries.len()));
+            for (index, (key, value)) in entries.iter().enumerate() {
+                command.arg(format!("GIT_CONFIG_KEY_{index}={key}"));
+                command.arg(format!("GIT_CONFIG_VALUE_{index}={value}"));
+            }
         }
         command.arg(program);
         command
@@ -597,16 +614,36 @@ mod tests {
     }
 
     #[test]
+    fn sudo_git_command_carries_user_identity_and_scoped_trust() {
+        let repo = crate::test_support::TempDir::new();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let command = make_cmd_with_config(
+            "git",
+            &repo,
+            true,
+            &[("user.name", "Example User".to_string())],
+        );
+        assert_eq!(command.get_program(), "sudo");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.first().map(String::as_str), Some("env"));
+        assert!(args.contains(&"GIT_CONFIG_COUNT=3".to_string()), "{args:?}");
+        assert!(args.contains(&"GIT_CONFIG_KEY_1=core.hooksPath".to_string()));
+        assert!(args.contains(&"GIT_CONFIG_KEY_2=user.name".to_string()));
+        assert!(args.contains(&"GIT_CONFIG_VALUE_2=Example User".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("git"));
+    }
+
+    #[test]
     fn test_is_git_repo_detection() {
-        let temp_dir = std::env::temp_dir().join(format!("flaker_test_git_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        let temp_dir = crate::test_support::TempDir::new();
         assert!(!is_git_repo(&temp_dir));
 
         let git_dir = temp_dir.join(".git");
         let _ = std::fs::create_dir_all(&git_dir);
         assert!(is_git_repo(&temp_dir));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::actions::{make_cmd, run_silent, run_visible};
+use crate::actions::{make_cmd, make_cmd_with_config, run_silent, run_visible};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -35,10 +35,44 @@ fn diff_status(output: &Output) -> Result<bool> {
     }
 }
 
+/// Identity the invoking user would commit with, so sudo commits are not authored by root.
+fn user_identity(dir: &Path) -> Result<Vec<(&'static str, String)>> {
+    let mut identity = Vec::new();
+    for key in ["user.name", "user.email"] {
+        let output = run_silent(read_command(dir).args(["config", "--get", key]))?;
+        match output.status.code() {
+            Some(0) => {
+                let value = String::from_utf8(output.stdout)
+                    .with_context(|| format!("Git {key} is not UTF-8"))?;
+                let value = value.trim();
+                if !value.is_empty() {
+                    identity.push((key, value.to_string()));
+                }
+            }
+            Some(1) => {}
+            _ => check_output(&output, "config")?,
+        }
+    }
+    Ok(identity)
+}
+
+fn git_command(dir: &Path, needs_sudo: bool) -> Result<Command> {
+    if needs_sudo {
+        Ok(make_cmd_with_config("git", dir, true, &user_identity(dir)?))
+    } else {
+        Ok(make_cmd("git", dir, false))
+    }
+}
+
 fn mutation(dir: &Path, needs_sudo: bool, args: &[&str], title: &str) -> Result<()> {
-    let mut command = make_cmd("git", dir, needs_sudo);
+    let mut command = git_command(dir, needs_sudo)?;
     command.args(args);
-    let status = run_visible(title, &format!("git {}", args.join(" ")), &mut command)?;
+    let prefix = if needs_sudo { "sudo " } else { "" };
+    let status = run_visible(
+        title,
+        &format!("{prefix}git {}", args.join(" ")),
+        &mut command,
+    )?;
     if !status.success() {
         bail!("git {} exited with status {status}", args.join(" "));
     }
@@ -200,18 +234,53 @@ pub fn get_recent_commits(dir: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Unstaged and staged diffs, followed by a list of untracked files Nix cannot see yet.
 pub fn get_diff(dir: &Path) -> Result<String> {
     let unstaged = checked_output(dir, &["diff", "--color=never", "--", "."])?;
     let staged = checked_output(dir, &["diff", "--cached", "--color=never", "--", "."])?;
+    let untracked = checked_output(
+        dir,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        ],
+    )?;
     let mut combined = String::from_utf8(unstaged.stdout).context("Working diff is not UTF-8")?;
     if !combined.is_empty() && !staged.stdout.is_empty() {
         combined.push('\n');
     }
     combined.push_str(&String::from_utf8(staged.stdout).context("Staged diff is not UTF-8")?);
+    let untracked = nul_paths(&untracked.stdout)?;
+    if !untracked.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str("Untracked files (staged on commit):\n");
+        for path in untracked {
+            combined.push_str("  ");
+            combined.push_str(&path);
+            combined.push('\n');
+        }
+    }
     Ok(combined)
 }
 
+/// Top-level directory of the repository containing `dir`.
+pub fn repository_root(dir: &Path) -> Result<String> {
+    let output = checked_output(dir, &["rev-parse", "--show-toplevel"])?;
+    Ok(String::from_utf8(output.stdout)
+        .context("Repository path is not UTF-8")?
+        .trim()
+        .to_string())
+}
+
+/// `reset --hard` affects the whole repository, so refuse while any edit could be lost.
 pub fn git_reset_hard(dir: &Path, needs_sudo: bool, hash: &str) -> Result<()> {
+    ensure_clean(dir)?;
     mutation(
         dir,
         needs_sudo,
@@ -431,7 +500,7 @@ pub fn trim_history(dir: &Path, needs_sudo: bool, target: &str, message: &str) -
     }
     let tree_output = checked_output(dir, &["rev-parse", "HEAD^{tree}"])?;
     let tree = String::from_utf8(tree_output.stdout)?.trim().to_string();
-    let mut command = make_cmd("git", dir, needs_sudo);
+    let mut command = git_command(dir, needs_sudo)?;
     command.args(["commit-tree", &tree, "-p", &target, "-m", message]);
     let signing =
         run_silent(read_command(dir).args(["config", "--bool", "--get", "commit.gpgsign"]))?;
@@ -587,6 +656,37 @@ mod tests {
             "old"
         );
     }
+    #[test]
+    fn hard_reset_refuses_to_discard_uncommitted_work() {
+        let repo = Repo::new();
+        repo.write("flake.nix", "old");
+        repo.commit("initial");
+        repo.write("flake.nix", "new");
+        repo.commit("change");
+        repo.write("other.txt", "work in progress");
+        repo.git(&["add", "other.txt"]);
+        assert!(git_reset_hard(&repo.0, false, "HEAD~1").is_err());
+        assert_eq!(
+            std::fs::read_to_string(repo.0.join("other.txt")).unwrap(),
+            "work in progress"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.0.join("flake.nix")).unwrap(),
+            "new"
+        );
+    }
+
+    #[test]
+    fn diff_lists_untracked_files() {
+        let repo = Repo::new();
+        repo.write("flake.nix", "{}");
+        repo.commit("initial");
+        repo.write("hosts/new.nix", "{}");
+        let diff = get_diff(&repo.0).unwrap();
+        assert!(diff.contains("Untracked files"), "{diff}");
+        assert!(diff.contains("hosts/new.nix"), "{diff}");
+    }
+
     #[test]
     fn lockfile_commit_preserves_unrelated_staged_changes() {
         let repo = Repo::new();

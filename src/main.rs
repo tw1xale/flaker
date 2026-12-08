@@ -46,6 +46,8 @@ impl Drop for TerminalGuard {
 mod actions;
 mod app;
 mod config;
+#[cfg(test)]
+mod test_support;
 mod theme;
 mod ui;
 
@@ -222,6 +224,31 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
         }
     }
 
+    /// Build the staged configuration before anything is committed, so a broken
+    /// configuration never enters history. Returns false after showing the failure.
+    fn build_before_commit(
+        app: &mut App,
+        flake_target: &str,
+        flake_dir: &std::path::Path,
+        needs_sudo: bool,
+        return_screen: SubMenuKind,
+    ) -> bool {
+        match nix::nixos_rebuild_build(flake_target, flake_dir, needs_sudo) {
+            Ok(()) => true,
+            Err(err) => {
+                app.screen = Screen::Result(ResultState {
+                    is_success: false,
+                    title: "BUILD FAILED — NOTHING COMMITTED".to_string(),
+                    message: format!(
+                        "{err:#}\nYour changes remain in the working tree; no commit was created."
+                    ),
+                    return_screen: Box::new(Screen::SubMenu(return_screen)),
+                });
+                false
+            }
+        }
+    }
+
     fn show_post_activation_closure_diff(
         app: &mut App,
         before_system: std::result::Result<&std::path::Path, &std::io::Error>,
@@ -295,6 +322,19 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
         }
 
         ExternalTask::RebuildCommitAndSwitch(msg) => {
+            if is_git {
+                // Nix only sees tracked files, so new files are staged before the build.
+                git::git_add(&flake_dir, needs_sudo, ".")?;
+                if !build_before_commit(
+                    app,
+                    &flake_target,
+                    &flake_dir,
+                    needs_sudo,
+                    SubMenuKind::Updates,
+                ) {
+                    return Ok(());
+                }
+            }
             let has_staged = if is_git {
                 git::commit_changes(&flake_dir, needs_sudo, &msg, ".")?
             } else {
@@ -392,8 +432,20 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
                     });
                 }
                 Ok(()) => {
+                    if is_git
+                        && !build_before_commit(
+                            app,
+                            &flake_target,
+                            &flake_dir,
+                            needs_sudo,
+                            SubMenuKind::Updates,
+                        )
+                    {
+                        return Ok(());
+                    }
+                    // Only the lockfile belongs to an update commit; other edits stay untouched.
                     let has_staged = if is_git {
-                        git::commit_changes(&flake_dir, needs_sudo, &msg, ".")?
+                        git::commit_changes(&flake_dir, needs_sudo, &msg, "flake.lock")?
                     } else {
                         false
                     };
@@ -413,7 +465,7 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
                                     "System successfully updated to latest package versions, committed, and activated{push_warn}"
                                 )
                             } else {
-                                "System successfully updated to latest package versions and activated (working tree had no changes to commit)".to_string()
+                                "System successfully updated to latest package versions and activated (flake.lock was already up to date)".to_string()
                             };
 
                             if !push_warn.is_empty() {
@@ -500,6 +552,17 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
                     });
                 }
                 Ok(()) => {
+                    if is_git
+                        && !build_before_commit(
+                            app,
+                            &flake_target,
+                            &flake_dir,
+                            needs_sudo,
+                            SubMenuKind::SelectiveUpdate,
+                        )
+                    {
+                        return Ok(());
+                    }
                     let committed =
                         is_git && git::commit_changes(&flake_dir, needs_sudo, &msg, "flake.lock")?;
 
@@ -555,8 +618,7 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
 
         ExternalTask::SoftRevertCommitAndSwitch(hash, msg) => {
             git::git_checkout_files(&flake_dir, needs_sudo, &hash)?;
-            let has_staged = git::commit_changes(&flake_dir, needs_sudo, &msg, ".")?;
-            if !has_staged {
+            if !git::path_has_changes(&flake_dir, ".")? {
                 app.screen = Screen::Result(ResultState {
                     is_success: true,
                     title: "NO CHANGES TO REVERT".to_string(),
@@ -565,6 +627,16 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
                 });
                 return Ok(());
             }
+            if !build_before_commit(
+                app,
+                &flake_target,
+                &flake_dir,
+                needs_sudo,
+                SubMenuKind::GitHistory,
+            ) {
+                return Ok(());
+            }
+            let has_staged = git::commit_changes(&flake_dir, needs_sudo, &msg, ".")?;
 
             let before_system = std::fs::canonicalize("/run/current-system");
             match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
@@ -611,13 +683,31 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
 
         ExternalTask::RestoreCommitAndSwitch(hash, paths, msg) => {
             let file = paths.join(", ");
-            if !is_git || paths.is_empty() || !git::has_uncommitted_changes(&flake_dir)? {
+            let mut restored_changes = false;
+            if is_git {
+                for path in &paths {
+                    if git::path_has_changes(&flake_dir, path)? {
+                        restored_changes = true;
+                        break;
+                    }
+                }
+            }
+            if !restored_changes {
                 app.screen = Screen::Result(ResultState {
                     is_success: true,
                     title: "NOTHING TO COMMIT".to_string(),
                     message: "No restored changes to commit.".to_string(),
                     return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
                 });
+                return Ok(());
+            }
+            if !build_before_commit(
+                app,
+                &flake_target,
+                &flake_dir,
+                needs_sudo,
+                SubMenuKind::GitHistory,
+            ) {
                 return Ok(());
             }
             git::git_commit_paths(&flake_dir, needs_sudo, &msg, &paths)?;
@@ -823,7 +913,8 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
             }
         }
 
-        ExternalTask::CleanStore => match nix::cleanup_nix_store() {
+        ExternalTask::CleanStore => match nix::cleanup_nix_store(app.config.general.gc_retention())
+        {
             Err(err) => {
                 app.screen = Screen::Result(ResultState {
                     is_success: false,
@@ -986,14 +1077,9 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
 #[cfg(test)]
 mod codex_audit {
     use super::*;
-    use std::path::PathBuf;
 
-    fn fixture(name: &str) -> PathBuf {
-        let root = std::env::temp_dir()
-            .join(format!("flaker_fixture_{}", std::process::id()))
-            .join(name);
-        std::fs::create_dir_all(&root).unwrap();
-        root
+    fn fixture(_name: &str) -> crate::test_support::TempDir {
+        crate::test_support::TempDir::new()
     }
 
     #[test]
@@ -1014,8 +1100,7 @@ mod codex_audit {
 
     #[test]
     fn failed_closure_comparison_must_propagate() {
-        let temp_dir = std::env::temp_dir().join(format!("flaker_audit_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        let temp_dir = crate::test_support::TempDir::new();
         let before = temp_dir.join("non-store-before");
         let after = temp_dir.join("non-store-after");
         let _ = std::fs::create_dir_all(&before);
@@ -1026,7 +1111,6 @@ mod codex_audit {
             result.is_err(),
             "expected comparison error, received {result:?}"
         );
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

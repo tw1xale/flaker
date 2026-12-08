@@ -264,68 +264,59 @@ pub fn find_rebuilt_system_packages(
 
         for entry in entries {
             let entry = entry.context("Cannot read system profile entry")?;
-            let path_after = entry.path();
-            let file_name = entry.file_name();
-            let path_before = dir_before.join(&file_name);
-
-            if !path_before.is_symlink() || !path_after.is_symlink() {
-                continue;
-            }
-
-            let target_before = fs::read_link(&path_before)?;
-            let target_after = fs::read_link(&path_after)?;
-
-            if target_before != target_after {
-                let canon_before = fs::canonicalize(&path_before)?;
-                let canon_after = fs::canonicalize(&path_after)?;
-
-                if canon_before == canon_after {
-                    continue;
-                }
-
-                let store_dir_after = canon_after.components().find_map(|c| {
-                    let s = c.as_os_str().to_string_lossy();
-                    if s.len() > 33 && s.chars().nth(32) == Some('-') {
-                        Some(s.to_string())
-                    } else {
-                        None
-                    }
-                });
-
-                let Some(store_dir) = store_dir_after else {
-                    continue;
-                };
-
-                let Some((_hash, pkg_name_ver)) = store_dir.split_once('-') else {
-                    continue;
-                };
-                let (pkg_name, version) = parse_pkg_name_and_version(pkg_name_ver);
-
-                if seen_packages.insert(pkg_name.to_lowercase()) {
-                    let len1 = fs::metadata(&canon_before)?.len();
-                    let len2 = fs::metadata(&canon_after)?.len();
-                    let delta = i128::from(len2)
-                        .checked_sub(i128::from(len1))
-                        .context("Package size delta overflow")?;
-                    let size_delta = format_size_delta(
-                        i64::try_from(delta).context("Package size delta exceeds i64")?,
-                    );
-
-                    let ver_str = version.as_deref().unwrap_or("rebuilt").to_string();
-                    rebuilts.push(ClosureDiffItem {
-                        package: pkg_name.clone(),
-                        before_version: version.clone(),
-                        after_version: version,
-                        size_delta,
-                        kind: DiffKind::Rebuilt,
-                        raw: format!("{pkg_name}: {ver_str}"),
-                    });
-                }
+            let path_before = dir_before.join(entry.file_name());
+            // A single dangling or unreadable link must not hide the whole comparison.
+            if let Some(item) = rebuilt_item(&path_before, &entry.path(), &mut seen_packages) {
+                rebuilts.push(item);
             }
         }
     }
 
     Ok(rebuilts)
+}
+
+/// Describes one executable whose store path changed without a version change.
+/// The size delta is that of the executable itself, not of the whole package.
+fn rebuilt_item(
+    path_before: &Path,
+    path_after: &Path,
+    seen_packages: &mut std::collections::HashSet<String>,
+) -> Option<ClosureDiffItem> {
+    if !path_before.is_symlink() || !path_after.is_symlink() {
+        return None;
+    }
+    if fs::read_link(path_before).ok()? == fs::read_link(path_after).ok()? {
+        return None;
+    }
+    let canon_before = fs::canonicalize(path_before).ok()?;
+    let canon_after = fs::canonicalize(path_after).ok()?;
+    if canon_before == canon_after {
+        return None;
+    }
+
+    let store_dir = canon_after.components().find_map(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        (s.len() > 33 && s.chars().nth(32) == Some('-')).then(|| s.to_string())
+    })?;
+    let (_hash, pkg_name_ver) = store_dir.split_once('-')?;
+    let (pkg_name, version) = parse_pkg_name_and_version(pkg_name_ver);
+    if !seen_packages.insert(pkg_name.to_lowercase()) {
+        return None;
+    }
+
+    let len_before = fs::metadata(&canon_before).ok()?.len();
+    let len_after = fs::metadata(&canon_after).ok()?.len();
+    let delta = i128::from(len_after).checked_sub(i128::from(len_before))?;
+    let size_delta = format_size_delta(i64::try_from(delta).ok()?);
+    let ver_str = version.as_deref().unwrap_or("rebuilt").to_string();
+    Some(ClosureDiffItem {
+        raw: format!("{pkg_name}: {ver_str}"),
+        package: pkg_name,
+        before_version: version.clone(),
+        after_version: version,
+        size_delta,
+        kind: DiffKind::Rebuilt,
+    })
 }
 
 /// Computes closure diff between two system closures (or paths).
@@ -546,19 +537,21 @@ pub fn nix_flake_update_inputs(dir: &Path, needs_sudo: bool, inputs: &[String]) 
     }
 }
 
-/// Executes full store garbage collection and deduplication.
-pub fn cleanup_nix_store() -> Result<()> {
+/// Executes store garbage collection and deduplication.
+/// `retention` (e.g. "14d") keeps recent generations; `None` deletes all but the current one.
+pub fn cleanup_nix_store(retention: Option<&str>) -> Result<()> {
     let needs_sudo = crate::actions::libc_getuid() != 0;
 
     let mut cmd1 = make_cmd("nix-collect-garbage", Path::new("."), needs_sudo);
-    cmd1.arg("-d");
+    let gc_args = match retention {
+        Some(age) => vec!["--delete-older-than", age],
+        None => vec!["-d"],
+    };
+    cmd1.args(&gc_args);
+    let prefix = if needs_sudo { "sudo " } else { "" };
     let s1 = run_visible(
         "COLLECTING OLD GENERATIONS & GARBAGE (1/2)",
-        if needs_sudo {
-            "sudo nix-collect-garbage -d"
-        } else {
-            "nix-collect-garbage -d"
-        },
+        &format!("{prefix}nix-collect-garbage {}", gc_args.join(" ")),
         &mut cmd1,
     )
     .context("Failed to run nix-collect-garbage")?;
@@ -599,15 +592,7 @@ mod tests {
 
     #[test]
     fn test_get_flake_inputs_from_lock() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "flaker_test_nix_inputs_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        let temp_dir = crate::test_support::TempDir::new();
 
         let lock_content = r#"{
   "nodes": {
@@ -656,21 +641,11 @@ mod tests {
             names,
             vec!["home-manager", "local-flake", "nixpkgs", "subinput"]
         );
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_get_flake_inputs_fallback_to_nix() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "flaker_test_nix_fallback_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        let temp_dir = crate::test_support::TempDir::new();
 
         let flake_content = r#"
 {
@@ -693,8 +668,6 @@ mod tests {
 
         let names: Vec<String> = inputs.into_iter().map(|i| i.name).collect();
         assert_eq!(names, vec!["disko", "nixpkgs", "rust-overlay"]);
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -824,8 +797,7 @@ warning: some warning
 
     #[test]
     fn test_find_rebuilt_system_packages_mock() {
-        let base = std::env::temp_dir().join(format!("flaker_test_rebuilt_{}", std::process::id()));
-        let _ = fs::create_dir_all(&base);
+        let base = crate::test_support::TempDir::new();
         let sys1 = base.join("sys1");
         let sys2 = base.join("sys2");
 
@@ -847,7 +819,6 @@ warning: some warning
         let _ = std::os::unix::fs::symlink(&store_flaker2, sw2_bin.join("flaker"));
 
         let rebuilts = find_rebuilt_system_packages(&sys1, &sys2, &[]).unwrap();
-        let _ = fs::remove_dir_all(&base);
 
         assert_eq!(rebuilts.len(), 1);
         assert_eq!(rebuilts[0].package, "flaker");
@@ -858,9 +829,7 @@ warning: some warning
 
     #[test]
     fn test_failed_closure_comparison_must_propagate() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("flaker_test_failed_closure_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        let temp_dir = crate::test_support::TempDir::new();
         let before = temp_dir.join("non-store-before");
         let after = temp_dir.join("non-store-after");
         let _ = std::fs::create_dir_all(&before);
@@ -871,14 +840,11 @@ warning: some warning
             result.is_err(),
             "expected comparison error for non-store paths, received {result:?}"
         );
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_lockfile_root_identifier_must_be_respected() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("flaker_test_renamed_root_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
+        let temp_dir = crate::test_support::TempDir::new();
         let lock_json = r#"{"version":7,"root":"project","nodes":{"project":{"inputs":{"nixpkgs":"nixpkgs"}},"nixpkgs":{"locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abcdef"}}}}"#;
         std::fs::write(temp_dir.join("flake.lock"), lock_json).unwrap();
 
@@ -889,6 +855,5 @@ warning: some warning
         );
         let inputs = result.unwrap();
         assert_eq!(inputs.first().map(|i| i.name.as_str()), Some("nixpkgs"));
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

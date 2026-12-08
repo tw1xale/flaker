@@ -1085,7 +1085,12 @@ impl App {
                 theme::ICON_CLEANUP
             ),
             lines: vec![
-                "All old system generations except current will be deleted,".to_string(),
+                match self.config.general.gc_retention() {
+                    Some(age) => format!("System generations older than {age} will be deleted,"),
+                    None => {
+                        "All old system generations except current will be deleted,".to_string()
+                    }
+                },
                 "and duplicate files in /nix/store will be hardlinked.".to_string(),
             ],
             affirmative_label: "Start Cleanup".to_string(),
@@ -1741,8 +1746,15 @@ impl App {
                     lines: vec![
                         format!("Target commit: {selected_hash}"),
                         format!(
-                            "All changes and commits after {selected_hash} will be PERMANENTLY LOST!"
+                            "Repository: {}",
+                            git::repository_root(&self.flake_dir)
+                                .unwrap_or_else(|_| self.flake_dir.display().to_string())
                         ),
+                        format!(
+                            "All commits after {selected_hash} will be PERMANENTLY LOST in the whole repository!"
+                        ),
+                        "WARNING: Changes will be force-pushed to the remote repository!"
+                            .to_string(),
                     ],
                     affirmative_label: "Yes, Hard Reset".to_string(),
                     negative_label: "Cancel".to_string(),
