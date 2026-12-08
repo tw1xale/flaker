@@ -23,7 +23,7 @@
 ## ⚡ Highlights
 
 - 🔨 **Instant NixOS Operations**: Rebuild & switch, update lockfile, full cycle update, and verification builds with single keystrokes.
-- 📜 **Built-in Git Management**: Interactive commit history with side-by-side diff/stat preview pane, live syntax-highlighted diffs, soft revert, hard reset, and history squashing.
+- 📜 **Git Integration**: Automatic commit & push after a successful build, plus one-key access to [lazygit](https://github.com/jesseduffield/lazygit) for history, diffs and rollbacks.
 - 🎨 **Adaptive Theming**: 8 built-in palettes (**Catppuccin** Mocha/Macchiato/Frappé/Latte, **Nord**, **Tokyo Night**, **Dracula**, **Gruvbox**) + custom HEX color overrides.
 - ⌨️ **Ergonomic Controls**: Instant single-digit selection (`1`, `2`, `3`...), fixed `q` shortcut for Back/Exit, and full key rebinding via `config.toml`.
 - 🛡️ **Safe & Intelligent**: Destructive actions require modal confirmation; non-root user configurations run cleanly without unnecessary `sudo`.
@@ -92,6 +92,7 @@ Add Flaker to your `inputs`:
 {
   environment.systemPackages = [
     inputs.flaker.packages.${pkgs.stdenv.hostPlatform.system}.default
+    pkgs.lazygit # optional: used by the "Git" menu item
   ];
 }
 ```
@@ -130,12 +131,10 @@ All system administration actions are categorized into clean submenus:
 - **Clean Garbage & Optimize Store**: Two-step cleanup (`nix-collect-garbage -d`, or `--delete-older-than <age>` when `general.gc_delete_older_than` is set → `nix-store --optimise`). *Requires confirmation.*
 - **System Generations History**: Inspects all system generations in an interactive, scrollable pager.
 
-### 📜 Git & History
-- **Show Working Changes (Git Diff)**: Integrated scrollable diff viewer with syntax highlighting (green for additions, red for deletions, mauve for hunk headers).
-- **Restore File or Patch (`git checkout <hash> -- <file>`)**: Interactive commit selector → select specific modified file with live file diff preview (or all files) → choose between restoring the full file or interactively restoring lines/hunks (`git checkout -p`) → optional commit & switch or keep in working tree.
-- **Hard Reset Rollback (`git reset --hard`)**: Interactive commit selector with live side-by-side diff preview → safety warning modal (shows the repository root and the force push) → hard reset of the whole repository, refused while it has uncommitted changes → switch system → force push. *Requires confirmation.*
-- **Soft Revert Rollback (`git checkout <hash> -- .`)**: Interactive commit selector with live side-by-side diff preview → restores tree state → test-builds → records a new commit → switches system and pushes.
-- **Trim History (`git reset --soft`)**: Interactive commit selector with live side-by-side diff preview → squashes commit history back to target commit while preserving working tree files → force push. *Requires confirmation.*
+### 📜 Git
+- **Open Git Client**: Opens [lazygit](https://github.com/jesseduffield/lazygit) (or the client set in `general.git_client`) in the flake directory for history, diffs, restores and rollbacks. For root-owned flakes such as `/etc/nixos` it runs through `sudo` with your own Git name and email, so commits are not authored by root.
+- **Automatic commits stay in Flaker**: Rebuild, lockfile update, full cycle and selective update commit and push for you after a successful test build. Flaker only ever performs a plain `git push`, never a force push.
+- **Rolling back**: revert or restore in lazygit, then run **Rebuild System** to test-build, commit and switch.
 
 ---
 
@@ -180,6 +179,10 @@ flake_target = ""
 # Leave empty to delete every generation except the current one.
 gc_delete_older_than = ""
 
+# Git client opened from the "Git" menu item; runs in the flake directory.
+# Examples: "lazygit", "gitui", "tig"
+git_client = "lazygit"
+
 [theme]
 # Color palette. Available built-in options:
 # "mocha" (default), "macchiato", "frappe", "latte",
@@ -216,9 +219,6 @@ palette = "mocha"
 rebuild = "rebuild"
 flake_update = "flake update"
 full_cycle = "full update"
-soft_revert = "revert to {hash}"
-trim_history = "trim history to {hash}"
-restore_file = "restore {file} from {hash}"
 
 [keybindings]
 # Enable instant single-digit selection (1, 2, 3...) for menu items

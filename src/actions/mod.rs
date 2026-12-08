@@ -399,6 +399,31 @@ pub fn make_cmd_with_config(
     command
 }
 
+/// Locate an executable the way a shell would, using the current user's PATH.
+pub fn find_program(name: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_executable = |path: &Path| {
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if name.contains('/') {
+        let path = expand_tilde(name);
+        if is_executable(&path) {
+            return Ok(path);
+        }
+    } else if let Some(paths) = std::env::var_os("PATH")
+        && let Some(found) = std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|candidate| is_executable(candidate))
+    {
+        return Ok(found);
+    }
+    anyhow::bail!(
+        "'{name}' was not found in PATH. Add it to your NixOS or Home Manager packages \
+         (e.g. environment.systemPackages = [ pkgs.lazygit ]), or set general.git_client."
+    )
+}
+
 /// Suspend only when a TUI is active; nested command batches stay suspended.
 pub struct TerminalSuspender {
     active: bool,
@@ -647,25 +672,12 @@ mod tests {
     }
 
     #[test]
-    fn test_git_get_commit_files_and_diff() {
-        let repo_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        if is_git_repo(repo_dir) {
-            let _ = git::get_commit_files(repo_dir, "HEAD");
-            let _ = git::get_file_diff_from_commit(repo_dir, "HEAD", "Cargo.toml");
-        }
-    }
-
-    #[test]
-    fn test_is_head_commit_and_parent() {
-        let repo_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        if is_git_repo(repo_dir) {
-            let _ = git::is_head_commit(repo_dir, "HEAD");
-            let _ = git::is_head_commit(repo_dir, "head");
-            assert!(!git::is_head_commit(repo_dir, "nonexistent123456789").unwrap_or(false));
-
-            let _ = git::has_parent_commit(repo_dir, "HEAD");
-            let _ = git::is_file_identical_to_head(repo_dir, "HEAD", "Cargo.toml");
-            let _ = git::is_commit_identical_to_head(repo_dir, "HEAD");
-        }
+    fn find_program_resolves_path_and_rejects_missing_or_non_executable() {
+        assert!(find_program("sh").is_ok_and(|path| path.is_absolute()));
+        assert!(find_program("flaker-definitely-missing-program").is_err());
+        let dir = crate::test_support::TempDir::new();
+        let plain = dir.join("not-executable");
+        std::fs::write(&plain, "").unwrap();
+        assert!(find_program(plain.to_str().unwrap()).is_err());
     }
 }

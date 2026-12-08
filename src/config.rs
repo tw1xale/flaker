@@ -16,9 +16,31 @@ pub struct GeneralConfig {
     /// Empty deletes every generation except the current one.
     #[serde(default)]
     pub gc_delete_older_than: String,
+
+    /// External Git client command, split on whitespace (no shell). Empty means "lazygit".
+    #[serde(default)]
+    pub git_client: String,
 }
 
 impl GeneralConfig {
+    /// Program and arguments of the external Git client.
+    pub fn git_client_command(&self) -> Vec<&str> {
+        let parts: Vec<&str> = self.git_client.split_whitespace().collect();
+        if parts.is_empty() {
+            vec!["lazygit"]
+        } else {
+            parts
+        }
+    }
+
+    /// Program name shown in the menu.
+    pub fn git_client_name(&self) -> &str {
+        self.git_client_command()
+            .first()
+            .copied()
+            .unwrap_or("lazygit")
+    }
+
     /// Accept only the `<days>d` form understood by `nix-collect-garbage`.
     pub fn gc_retention(&self) -> Option<&str> {
         let value = self.gc_delete_older_than.trim();
@@ -109,15 +131,6 @@ pub struct CommitTemplatesConfig {
 
     #[serde(default = "default_commit_full_cycle")]
     pub full_cycle: String,
-
-    #[serde(default = "default_commit_soft_revert")]
-    pub soft_revert: String,
-
-    #[serde(default = "default_commit_trim_history")]
-    pub trim_history: String,
-
-    #[serde(default = "default_commit_restore_file")]
-    pub restore_file: String,
 }
 
 fn default_commit_rebuild() -> String {
@@ -132,27 +145,12 @@ fn default_commit_full_cycle() -> String {
     "full update".to_string()
 }
 
-fn default_commit_soft_revert() -> String {
-    "revert to {hash}".to_string()
-}
-
-fn default_commit_trim_history() -> String {
-    "trim history to {hash}".to_string()
-}
-
-fn default_commit_restore_file() -> String {
-    "restore {file} from {hash}".to_string()
-}
-
 impl Default for CommitTemplatesConfig {
     fn default() -> Self {
         Self {
             rebuild: default_commit_rebuild(),
             flake_update: default_commit_flake_update(),
             full_cycle: default_commit_full_cycle(),
-            soft_revert: default_commit_soft_revert(),
-            trim_history: default_commit_trim_history(),
-            restore_file: default_commit_restore_file(),
         }
     }
 }
@@ -363,14 +361,6 @@ impl KeybindingsConfig {
         format!("Press [{sel}] to confirm (or use default)  •  [{b}] Cancel")
     }
 
-    pub fn filter_hint(&self) -> String {
-        let sel = format_keys_display(&self.select);
-        let b = format_keys_display(&self.back);
-        format!(
-            "Type to filter  •  [↑/↓] Commits  •  [PgUp/PgDn] Diff  •  [{sel}] Select  •  [{b}] Cancel"
-        )
-    }
-
     pub fn pager_hint(&self, current: usize, total: usize) -> String {
         let b = format_keys_display(&self.back);
         let q = format_keys_display(&self.quit);
@@ -540,6 +530,10 @@ flake_target = ""
 # Leave empty to delete every generation except the current one.
 gc_delete_older_than = ""
 
+# Git client opened from the "Git" menu item; runs in the flake directory.
+# Examples: "lazygit", "gitui", "tig"
+git_client = "lazygit"
+
 [theme]
 # Color palette. Available built-in options:
 # "mocha" (default), "macchiato", "frappe", "latte",
@@ -574,9 +568,6 @@ palette = "mocha"
 rebuild = "rebuild"
 flake_update = "flake update"
 full_cycle = "full update"
-soft_revert = "revert to {hash}"
-trim_history = "trim history to {hash}"
-restore_file = "restore {file} from {hash}"
 
 [keybindings]
 # Enable instant single-digit selection (1, 2, 3...) for menu items
@@ -728,10 +719,8 @@ mod tests {
         assert_eq!(cfg.general.flake_target, "/etc/nixos#desktop");
         assert_eq!(cfg.theme.palette, "nord");
         assert_eq!(cfg.commit_templates.rebuild, "chore: rebuild system");
-        assert_eq!(
-            cfg.commit_templates.restore_file,
-            "restore {file} from {hash}"
-        );
+        assert_eq!(cfg.commit_templates.full_cycle, "full update");
+        assert_eq!(cfg.general.git_client_name(), "lazygit");
         assert!(cfg.keybindings.enable_quick_digits);
         assert_eq!(cfg.keybindings.back_item_key, "q");
         assert_eq!(cfg.keybindings.up, vec!["Up", "w"]);
@@ -781,10 +770,6 @@ mod tests {
             kb.input_modal_hint(),
             "Press [Space] to confirm (or use default)  •  [Esc] Cancel"
         );
-        assert_eq!(
-            kb.filter_hint(),
-            "Type to filter  •  [↑/↓] Commits  •  [PgUp/PgDn] Diff  •  [Space] Select  •  [Esc] Cancel"
-        );
     }
     #[test]
     fn test_custom_palettes_toml_parsing() {
@@ -827,5 +812,29 @@ mod tests {
             general.gc_delete_older_than = invalid.to_string();
             assert_eq!(general.gc_retention(), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn git_client_defaults_to_lazygit_and_splits_arguments() {
+        let mut general = GeneralConfig::default();
+        assert_eq!(general.git_client_command(), ["lazygit"]);
+        general.git_client = "  gitui --watcher ".to_string();
+        assert_eq!(general.git_client_command(), ["gitui", "--watcher"]);
+        assert_eq!(general.git_client_name(), "gitui");
+    }
+
+    #[test]
+    fn removed_history_templates_in_old_configs_are_ignored() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [commit_templates]
+            rebuild = "rebuild"
+            soft_revert = "revert to {hash}"
+            trim_history = "trim history to {hash}"
+            restore_file = "restore {file} from {hash}"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.commit_templates.rebuild, "rebuild");
     }
 }

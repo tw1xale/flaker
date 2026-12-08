@@ -581,18 +581,12 @@ pub const ICON_GIT: &str = "\u{f418}"; //  nf-oct-git_branch
 pub const ICON_TEST_BUILD: &str = "\u{f0c3}"; //  nf-fa-flask
 pub const ICON_CLEANUP: &str = "\u{f1f8}"; //  nf-fa-trash
 pub const ICON_HISTORY: &str = "\u{f1da}"; //  nf-fa-history
-pub const ICON_DIFF: &str = "\u{f002}"; //  nf-fa-search / diff
-pub const ICON_HARD_RESET: &str = "\u{f04a}"; //  nf-fa-backward
-pub const ICON_SOFT_REVERT: &str = "\u{f418}"; //  nf-oct-git_branch
-pub const ICON_TRIM: &str = "\u{f0c4}"; //  nf-fa-scissors
 pub const ICON_BACK: &str = "\u{f060}"; //  nf-fa-arrow_left
 pub const ICON_EXIT: &str = "\u{f08b}"; //  nf-fa-sign_out
 pub const ICON_SUCCESS: &str = "\u{f058}"; //  nf-fa-check_circle
 pub const ICON_ERROR: &str = "\u{f057}"; //  nf-fa-times_circle
-pub const ICON_WARNING: &str = "\u{f071}"; //  nf-fa-exclamation_triangle
 pub const ICON_COMMIT: &str = "\u{f417}"; //  nf-oct-git_commit
 pub const ICON_SEARCH: &str = "\u{f002}"; //  nf-fa-search
-pub const ICON_FILE: &str = "\u{f15b}"; //  nf-fa-file
 pub const ICON_PATCH: &str = "\u{f044}"; //  nf-fa-pencil_square_o
 
 #[cfg(test)]

@@ -155,7 +155,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                     is_success: false,
                     title: "ACTION FAILED".to_string(),
                     message: format!("{error:#}"),
-                    return_screen: Box::new(Screen::SubMenu(return_screen)),
+                    return_screen: Box::new(return_screen),
                 });
             }
             suspender.resume()?;
@@ -173,8 +173,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                 app.handle_key(key);
             }
             Event::Mouse(mouse) => {
-                let term_width = terminal.size()?.width;
-                app.handle_mouse(mouse, term_width);
+                app.handle_mouse(mouse);
             }
             _ => {}
         }
@@ -217,8 +216,8 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
     }
 
     /// Try to push; returns an optional warning suffix for the result message.
-    fn try_push(dir: &std::path::Path, needs_sudo: bool, force: bool) -> String {
-        match git::git_push(dir, needs_sudo, force) {
+    fn try_push(dir: &std::path::Path, needs_sudo: bool) -> String {
+        match git::git_push(dir, needs_sudo) {
             Ok(_) => String::new(),
             Err(err) => format!("\n⚠ Git push failed: {err}"),
         }
@@ -345,7 +344,7 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
             match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
                 Ok(()) => {
                     let push_warn = if is_git && has_staged {
-                        try_push(&flake_dir, needs_sudo, false)
+                        try_push(&flake_dir, needs_sudo)
                     } else {
                         String::new()
                     };
@@ -454,7 +453,7 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
                     match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
                         Ok(()) => {
                             let push_warn = if is_git && has_staged {
-                                try_push(&flake_dir, needs_sudo, false)
+                                try_push(&flake_dir, needs_sudo)
                             } else {
                                 String::new()
                             };
@@ -570,7 +569,7 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
                     match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
                         Ok(()) => {
                             let push_warn = if is_git && committed {
-                                try_push(&flake_dir, needs_sudo, false)
+                                try_push(&flake_dir, needs_sudo)
                             } else {
                                 String::new()
                             };
@@ -612,200 +611,6 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
                             });
                         }
                     }
-                }
-            }
-        }
-
-        ExternalTask::SoftRevertCommitAndSwitch(hash, msg) => {
-            git::git_checkout_files(&flake_dir, needs_sudo, &hash)?;
-            if !git::path_has_changes(&flake_dir, ".")? {
-                app.screen = Screen::Result(ResultState {
-                    is_success: true,
-                    title: "NO CHANGES TO REVERT".to_string(),
-                    message: format!("Files are already identical to commit {hash}."),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-                return Ok(());
-            }
-            if !build_before_commit(
-                app,
-                &flake_target,
-                &flake_dir,
-                needs_sudo,
-                SubMenuKind::GitHistory,
-            ) {
-                return Ok(());
-            }
-            let has_staged = git::commit_changes(&flake_dir, needs_sudo, &msg, ".")?;
-
-            let before_system = std::fs::canonicalize("/run/current-system");
-            match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
-                Ok(()) => {
-                    let push_warn = if is_git && has_staged {
-                        try_push(&flake_dir, needs_sudo, false)
-                    } else {
-                        String::new()
-                    };
-
-                    app.generation = nix::get_system_generation();
-                    let action_desc = format!(
-                        "Working tree reverted to {hash}, committed, and system activated{push_warn}"
-                    );
-
-                    if !push_warn.is_empty() {
-                        app.screen = Screen::Result(ResultState {
-                            is_success: true,
-                            title: "SOFT REVERT SUCCESSFUL".to_string(),
-                            message: action_desc,
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                        });
-                    } else {
-                        show_post_activation_closure_diff(
-                            app,
-                            before_system.as_deref(),
-                            &format!("Soft Revert to {hash}"),
-                            SubMenuKind::GitHistory,
-                            "SOFT REVERT SUCCESSFUL",
-                            &action_desc,
-                        );
-                    }
-                }
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "REBUILD AFTER SOFT REVERT FAILED".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    });
-                }
-            }
-        }
-
-        ExternalTask::RestoreCommitAndSwitch(hash, paths, msg) => {
-            let file = paths.join(", ");
-            let mut restored_changes = false;
-            if is_git {
-                for path in &paths {
-                    if git::path_has_changes(&flake_dir, path)? {
-                        restored_changes = true;
-                        break;
-                    }
-                }
-            }
-            if !restored_changes {
-                app.screen = Screen::Result(ResultState {
-                    is_success: true,
-                    title: "NOTHING TO COMMIT".to_string(),
-                    message: "No restored changes to commit.".to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-                return Ok(());
-            }
-            if !build_before_commit(
-                app,
-                &flake_target,
-                &flake_dir,
-                needs_sudo,
-                SubMenuKind::GitHistory,
-            ) {
-                return Ok(());
-            }
-            git::git_commit_paths(&flake_dir, needs_sudo, &msg, &paths)?;
-            let has_staged = true;
-
-            let before_system = std::fs::canonicalize("/run/current-system");
-            match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
-                Ok(()) => {
-                    let push_warn = if is_git && has_staged {
-                        try_push(&flake_dir, needs_sudo, false)
-                    } else {
-                        String::new()
-                    };
-
-                    app.generation = nix::get_system_generation();
-                    let action_desc = format!(
-                        "Restored {file} from {hash}, committed, and system activated{push_warn}"
-                    );
-
-                    if !push_warn.is_empty() {
-                        app.screen = Screen::Result(ResultState {
-                            is_success: true,
-                            title: "RESTORE & REBUILD SUCCESSFUL".to_string(),
-                            message: action_desc,
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                        });
-                    } else {
-                        show_post_activation_closure_diff(
-                            app,
-                            before_system.as_deref(),
-                            &format!("Restore {file} from {hash}"),
-                            SubMenuKind::GitHistory,
-                            "RESTORE & REBUILD SUCCESSFUL",
-                            &action_desc,
-                        );
-                    }
-                }
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "REBUILD FAILED".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    });
-                }
-            }
-        }
-
-        ExternalTask::HardReset(hash) => {
-            let r1 = git::git_reset_hard(&flake_dir, needs_sudo, &hash);
-            if let Err(err) = r1 {
-                app.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: format!("HARD ROLLBACK TO {hash} FAILED"),
-                    message: err.to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-                return Ok(());
-            }
-
-            let before_system = std::fs::canonicalize("/run/current-system");
-            match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
-                Ok(()) => {
-                    let push_warn = if is_git {
-                        try_push(&flake_dir, needs_sudo, true)
-                    } else {
-                        String::new()
-                    };
-
-                    app.generation = nix::get_system_generation();
-                    let action_desc =
-                        format!("Hard reset to {hash} and system activated{push_warn}");
-
-                    if !push_warn.is_empty() {
-                        app.screen = Screen::Result(ResultState {
-                            is_success: true,
-                            title: "HARD ROLLBACK SUCCESSFUL".to_string(),
-                            message: action_desc,
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                        });
-                    } else {
-                        show_post_activation_closure_diff(
-                            app,
-                            before_system.as_deref(),
-                            &format!("Hard Reset to {hash}"),
-                            SubMenuKind::GitHistory,
-                            "HARD ROLLBACK SUCCESSFUL",
-                            &action_desc,
-                        );
-                    }
-                }
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: format!("HARD ROLLBACK TO {hash} FAILED"),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    });
                 }
             }
         }
@@ -852,7 +657,7 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
                         });
                     } else {
                         let push_warn = if is_git {
-                            try_push(&flake_dir, needs_sudo, false)
+                            try_push(&flake_dir, needs_sudo)
                         } else {
                             String::new()
                         };
@@ -933,139 +738,16 @@ fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
             }
         },
 
-        ExternalTask::TrimHistoryCommitAndPush(hash, msg) => {
-            git::trim_history(&flake_dir, needs_sudo, &hash, &msg)?;
-            match git::git_push(&flake_dir, needs_sudo, true) {
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "HISTORY COMPACTED LOCALLY".to_string(),
-                        message: format!("Git push failed: {err}"),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    });
-                }
-                Ok(pushed) => {
-                    let destination = if pushed {
-                        "and force-pushed"
-                    } else {
-                        "locally (no remote configured)"
-                    };
-                    app.screen = Screen::Result(ResultState {
-                        is_success: true,
-                        title: "HISTORY COMPACT SUCCESSFUL".to_string(),
-                        message: format!("Commits up to {hash} squashed {destination}"),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    });
-                }
+        ExternalTask::OpenGitClient => {
+            if !is_git {
+                anyhow::bail!("No Git repository found in {}", flake_dir.display());
             }
-        }
-
-        ExternalTask::RestoreFile(hash, file) => {
-            match git::git_restore_file(&flake_dir, needs_sudo, &hash, &file) {
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "RESTORE FILE FAILED".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    });
-                }
-                Ok(()) => {
-                    let has_changes = git::path_has_changes(&flake_dir, &file)?;
-                    if has_changes {
-                        let cancel_screen = Box::new(Screen::Result(ResultState {
-                            is_success: true,
-                            title: "FILE RESTORED TO WORKING TREE".to_string(),
-                            message: format!(
-                                "Restored '{file}' into working tree from {hash}.\nChanges remain uncommitted for your review."
-                            ),
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                        }));
-
-                        app.screen = Screen::Confirm(crate::app::ConfirmState {
-                            title: "RESTORE COMPLETED".to_string(),
-                            lines: vec![
-                                format!("Restored '{file}' from {hash} into working tree."),
-                                "Would you like to commit and switch system now?".to_string(),
-                            ],
-                            affirmative_label: "Commit & Switch".to_string(),
-                            negative_label: "Keep in Working Tree".to_string(),
-                            selected_button: 1,
-                            is_danger: false,
-                            on_confirm: crate::app::PendingAction::RestoreCommitAndSwitch(
-                                hash,
-                                vec![file],
-                            ),
-                            on_secondary: None,
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                            on_cancel_screen: Some(cancel_screen),
-                        });
-                    } else {
-                        app.screen = Screen::Result(ResultState {
-                            is_success: true,
-                            title: "NO CHANGES DETECTED".to_string(),
-                            message: format!(
-                                "File '{file}' at {hash} is already identical to the current working tree. No changes applied."
-                            ),
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                        });
-                    }
-                }
-            }
-        }
-
-        ExternalTask::RestorePatch(hash, file_opt) => {
-            let res = git::git_restore_patch(&flake_dir, needs_sudo, &hash, file_opt.as_deref());
-            match res {
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "PATCH RESTORE FAILED".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    });
-                }
-                Ok(()) => {
-                    let paths = git::changed_paths(&flake_dir)?;
-                    if !paths.is_empty() {
-                        let target_name = file_opt.as_deref().unwrap_or("all files");
-                        let cancel_screen = Box::new(Screen::Result(ResultState {
-                            is_success: true,
-                            title: "PATCH KEPT IN WORKING TREE".to_string(),
-                            message: format!(
-                                "Applied interactive changes from {hash} ({target_name}).\nChanges remain uncommitted for your review."
-                            ),
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                        }));
-
-                        app.screen = Screen::Confirm(crate::app::ConfirmState {
-                            title: "PATCH RESTORE COMPLETED".to_string(),
-                            lines: vec![
-                                format!("Applied interactive changes from {hash} ({target_name})."),
-                                "Would you like to commit and switch system now?".to_string(),
-                            ],
-                            affirmative_label: "Commit & Switch".to_string(),
-                            negative_label: "Keep in Working Tree".to_string(),
-                            selected_button: 1,
-                            is_danger: false,
-                            on_confirm: crate::app::PendingAction::RestoreCommitAndSwitch(
-                                hash, paths,
-                            ),
-                            on_secondary: None,
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                            on_cancel_screen: Some(cancel_screen),
-                        });
-                    } else {
-                        app.screen = Screen::Result(ResultState {
-                            is_success: true,
-                            title: "NO CHANGES APPLIED".to_string(),
-                            message: "Interactive patch finished without modifications."
-                                .to_string(),
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                        });
-                    }
-                }
-            }
+            git::open_client(
+                &flake_dir,
+                needs_sudo,
+                &app.config.general.git_client_command(),
+            )?;
+            app.screen = Screen::TopMenu;
         }
     }
 

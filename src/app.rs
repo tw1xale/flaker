@@ -15,8 +15,6 @@ use crate::config::{Config, load_config};
 use crate::theme::{self, Theme};
 use crate::ui::{
     confirm::{ConfirmParams, render_confirm},
-    diff::prettify_diff,
-    filter::{FilterParams, render_filter},
     header::{centered_rect, render_header},
     input_modal::render_input_modal,
     menu::{MenuParams, render_menu},
@@ -30,7 +28,6 @@ pub enum SubMenuKind {
     Updates,
     SelectiveUpdate,
     Maintenance,
-    GitHistory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,32 +45,17 @@ pub struct SelectiveUpdateState {
     pub return_screen: Box<Screen>,
 }
 
-#[derive(Debug, Clone)]
-pub enum FilterFlow {
-    HardReset,
-    SoftRevert,
-    TrimHistory,
-    Restore,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputFlow {
     Rebuild,
     Lockfile,
     FullCycle,
-    SoftRevert(String),
-    TrimHistory(String),
-    RestoreFile(String, Vec<String>),
     SelectiveFullCycle(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
 pub enum PendingAction {
     CleanStore,
-    HardResetExecute(String),
-    TrimHistorySoftReset(String),
-    RestoreFileExecute(String, String),
-    RestoreCommitAndSwitch(String, Vec<String>),
     SelectiveUpdateLockfile(Vec<String>),
     SelectiveFullCycle(Vec<String>),
 }
@@ -99,31 +81,6 @@ pub struct InputModalState {
     pub input: Input,
     pub flow: InputFlow,
     pub return_screen: Box<Screen>,
-}
-
-#[derive(Debug, Clone)]
-pub struct CommitFilterState {
-    pub header_title: String,
-    pub flow: FilterFlow,
-    pub commits: Vec<String>,
-    pub input: Input,
-    pub selected_index: usize,
-    pub return_screen: Box<Screen>,
-    pub preview_hash: String,
-    pub preview_lines: Vec<String>,
-    pub preview_scroll: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct FileFilterState {
-    pub commit_hash: String,
-    pub files: Vec<String>,
-    pub input: Input,
-    pub selected_index: usize,
-    pub return_screen: Box<Screen>,
-    pub preview_file: String,
-    pub preview_lines: Vec<String>,
-    pub preview_scroll: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -160,8 +117,6 @@ pub enum ScreenTag {
     SubMenu(SubMenuKind),
     Confirm,
     InputModal,
-    CommitFilter,
-    FileFilter,
     Pager,
     Result,
     SelectiveUpdate,
@@ -174,8 +129,6 @@ pub enum Screen {
     SubMenu(SubMenuKind),
     Confirm(ConfirmState),
     InputModal(InputModalState),
-    CommitFilter(CommitFilterState),
-    FileFilter(FileFilterState),
     Pager(PagerState),
     Result(ResultState),
     SelectiveUpdate(SelectiveUpdateState),
@@ -189,8 +142,6 @@ impl Screen {
             Screen::SubMenu(kind) => ScreenTag::SubMenu(*kind),
             Screen::Confirm(_) => ScreenTag::Confirm,
             Screen::InputModal(_) => ScreenTag::InputModal,
-            Screen::CommitFilter(_) => ScreenTag::CommitFilter,
-            Screen::FileFilter(_) => ScreenTag::FileFilter,
             Screen::Pager(_) => ScreenTag::Pager,
             Screen::Result(_) => ScreenTag::Result,
             Screen::SelectiveUpdate(_) => ScreenTag::SelectiveUpdate,
@@ -214,28 +165,21 @@ pub enum ExternalTask {
     SelectiveFullCycleSwitchOnly(Vec<String>),
     TestBuild,
     CleanStore,
-    HardReset(String),
-    SoftRevertCommitAndSwitch(String, String),
-    TrimHistoryCommitAndPush(String, String),
-    RestoreFile(String, String),
-    RestorePatch(String, Option<String>),
-    RestoreCommitAndSwitch(String, Vec<String>, String),
+    /// History, diffs and rollbacks are delegated to an external Git client.
+    OpenGitClient,
 }
 
 impl ExternalTask {
-    pub fn return_screen(&self) -> SubMenuKind {
+    pub fn return_screen(&self) -> Screen {
         match self {
             Self::SelectiveUpdateFlakeOnly(_)
             | Self::SelectiveFullCycleSwitchOnly(_)
-            | Self::SelectiveFullCycleCommitAndSwitch(_, _) => SubMenuKind::SelectiveUpdate,
-            Self::CleanStore => SubMenuKind::Maintenance,
-            Self::SoftRevertCommitAndSwitch(_, _)
-            | Self::HardReset(_)
-            | Self::TrimHistoryCommitAndPush(_, _)
-            | Self::RestoreFile(_, _)
-            | Self::RestorePatch(_, _)
-            | Self::RestoreCommitAndSwitch(_, _, _) => SubMenuKind::GitHistory,
-            _ => SubMenuKind::Updates,
+            | Self::SelectiveFullCycleCommitAndSwitch(_, _) => {
+                Screen::SubMenu(SubMenuKind::SelectiveUpdate)
+            }
+            Self::CleanStore => Screen::SubMenu(SubMenuKind::Maintenance),
+            Self::OpenGitClient => Screen::TopMenu,
+            _ => Screen::SubMenu(SubMenuKind::Updates),
         }
     }
 }
@@ -329,9 +273,13 @@ impl App {
                 let item0 = format!("{}  Updates", theme::ICON_REBUILD);
                 let item1 = format!("{}  Maintenance", theme::ICON_CLEANUP);
                 let item2 = if self.is_git {
-                    format!("{}  Git & History", theme::ICON_GIT)
+                    format!(
+                        "{}  Git ({})",
+                        theme::ICON_GIT,
+                        self.config.general.git_client_name()
+                    )
                 } else {
-                    format!("{}  Git & History (No Git)", theme::ICON_GIT)
+                    format!("{}  Git (No Git)", theme::ICON_GIT)
                 };
                 let item3 = format!("{}  Exit", theme::ICON_EXIT);
                 let items = [
@@ -392,23 +340,6 @@ impl App {
                         vec![
                             format!("{}  Clean Garbage & Optimize Store", theme::ICON_CLEANUP),
                             format!("{}  System Generations History", theme::ICON_HISTORY),
-                            format!("{}  Back", theme::ICON_BACK),
-                        ],
-                    ),
-                    SubMenuKind::GitHistory => (
-                        "Git & History",
-                        vec![
-                            format!("{}  Show Working Changes (Git Diff)", theme::ICON_DIFF),
-                            format!("{}  Restore File or Lines from History", theme::ICON_FILE),
-                            format!(
-                                "{}  Rollback (Hard Reset: git reset --hard)",
-                                theme::ICON_HARD_RESET
-                            ),
-                            format!(
-                                "{}  Rollback (Soft Revert: git checkout -- .)",
-                                theme::ICON_SOFT_REVERT
-                            ),
-                            format!("{}  Trim History (git reset --soft)", theme::ICON_TRIM),
                             format!("{}  Back", theme::ICON_BACK),
                         ],
                     ),
@@ -478,61 +409,6 @@ impl App {
                 );
             }
 
-            Screen::CommitFilter(state) => {
-                let filtered = filter_commits(&state.commits, state.input.value());
-                let filtered_refs: Vec<(&str, Vec<usize>)> = filtered
-                    .iter()
-                    .map(|(s, indices)| (s.as_str(), indices.clone()))
-                    .collect();
-                let hint = self.config.keybindings.filter_hint();
-                let title = format!("{}  SELECT COMMIT", theme::ICON_HISTORY);
-                let params = FilterParams {
-                    title: &title,
-                    header_title: &state.header_title,
-                    input: &state.input,
-                    search_placeholder: "Filter by hash, date, or message...",
-                    empty_message: " No matching commits found.",
-                    filtered_items: &filtered_refs,
-                    selected_index: state.selected_index,
-                    hint: &hint,
-                    preview_hash: &state.preview_hash,
-                    preview_lines: &state.preview_lines,
-                    preview_scroll: state.preview_scroll,
-                };
-
-                render_filter(frame, area, &params, &self.theme);
-            }
-
-            Screen::FileFilter(state) => {
-                let filtered = filter_commits(&state.files, state.input.value());
-                let filtered_refs: Vec<(&str, Vec<usize>)> = filtered
-                    .iter()
-                    .map(|(s, indices)| (s.as_str(), indices.clone()))
-                    .collect();
-                let hint =
-                    "[Enter] Restore  •  [Ctrl-p] Patch  •  [PgUp/PgDn] Scroll  •  [Esc] Back";
-                let title = format!("{}  SELECT FILE TO RESTORE", theme::ICON_FILE);
-                let header_title = format!(
-                    "Commit {} • Select file to restore or patch",
-                    state.commit_hash
-                );
-                let params = FilterParams {
-                    title: &title,
-                    header_title: &header_title,
-                    input: &state.input,
-                    search_placeholder: "Filter files...",
-                    empty_message: " No matching files found.",
-                    filtered_items: &filtered_refs,
-                    selected_index: state.selected_index,
-                    hint,
-                    preview_hash: &state.preview_file,
-                    preview_lines: &state.preview_lines,
-                    preview_scroll: state.preview_scroll,
-                };
-
-                render_filter(frame, area, &params, &self.theme);
-            }
-
             Screen::Pager(state) => {
                 let hint = self
                     .config
@@ -578,8 +454,6 @@ impl App {
             ScreenTag::SubMenu(kind) => self.handle_sub_menu_key(kind, key),
             ScreenTag::Confirm => self.handle_confirm_key(key),
             ScreenTag::InputModal => self.handle_input_modal_key(key),
-            ScreenTag::CommitFilter => self.handle_commit_filter_key(key),
-            ScreenTag::FileFilter => self.handle_file_filter_key(key),
             ScreenTag::Pager => self.handle_pager_key(key),
             ScreenTag::Result => self.handle_result_key(key),
             ScreenTag::SelectiveUpdate => self.handle_selective_update_key(key),
@@ -587,53 +461,9 @@ impl App {
         }
     }
 
-    pub fn handle_mouse(&mut self, mouse: MouseEvent, term_width: u16) {
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
             MouseEventKind::ScrollUp => match self.screen.tag() {
-                ScreenTag::CommitFilter => {
-                    let mut should_update = false;
-                    if let Screen::CommitFilter(ref mut state) = self.screen {
-                        let is_wide = term_width >= 96;
-                        let max_popup_w = if is_wide { 136 } else { 76 };
-                        let popup_w = max_popup_w.min(term_width.saturating_sub(2));
-                        let popup_x = term_width.saturating_sub(popup_w) / 2;
-                        let inner_w = popup_w.saturating_sub(2);
-                        let split_x = popup_x
-                            .saturating_add(1)
-                            .saturating_add(inner_w.saturating_mul(45) / 100);
-                        if is_wide && mouse.column >= split_x {
-                            state.preview_scroll = state.preview_scroll.saturating_sub(1);
-                        } else if state.selected_index > 0 {
-                            state.selected_index = state.selected_index.saturating_sub(1);
-                            should_update = true;
-                        }
-                    }
-                    if should_update {
-                        self.update_commit_preview();
-                    }
-                }
-                ScreenTag::FileFilter => {
-                    let mut should_update = false;
-                    if let Screen::FileFilter(ref mut state) = self.screen {
-                        let is_wide = term_width >= 96;
-                        let max_popup_w = if is_wide { 136 } else { 76 };
-                        let popup_w = max_popup_w.min(term_width.saturating_sub(2));
-                        let popup_x = term_width.saturating_sub(popup_w) / 2;
-                        let inner_w = popup_w.saturating_sub(2);
-                        let split_x = popup_x
-                            .saturating_add(1)
-                            .saturating_add(inner_w.saturating_mul(45) / 100);
-                        if is_wide && mouse.column >= split_x {
-                            state.preview_scroll = state.preview_scroll.saturating_sub(1);
-                        } else if state.selected_index > 0 {
-                            state.selected_index = state.selected_index.saturating_sub(1);
-                            should_update = true;
-                        }
-                    }
-                    if should_update {
-                        self.update_file_preview();
-                    }
-                }
                 ScreenTag::Pager => {
                     if let Screen::Pager(ref mut state) = self.screen {
                         state.scroll_offset = state.scroll_offset.saturating_sub(1);
@@ -658,62 +488,6 @@ impl App {
                 _ => {}
             },
             MouseEventKind::ScrollDown => match self.screen.tag() {
-                ScreenTag::CommitFilter => {
-                    let mut should_update = false;
-                    if let Screen::CommitFilter(ref mut state) = self.screen {
-                        let is_wide = term_width >= 96;
-                        let max_popup_w = if is_wide { 136 } else { 76 };
-                        let popup_w = max_popup_w.min(term_width.saturating_sub(2));
-                        let popup_x = term_width.saturating_sub(popup_w) / 2;
-                        let inner_w = popup_w.saturating_sub(2);
-                        let split_x = popup_x
-                            .saturating_add(1)
-                            .saturating_add(inner_w.saturating_mul(45) / 100);
-                        if is_wide && mouse.column >= split_x {
-                            let total = state.preview_lines.len();
-                            state.preview_scroll = (state.preview_scroll.saturating_add(1))
-                                .min(total.saturating_sub(1));
-                        } else {
-                            let filtered = filter_commits(&state.commits, state.input.value());
-                            let count = filtered.len();
-                            if count > 0 && state.selected_index.saturating_add(1) < count {
-                                state.selected_index = state.selected_index.saturating_add(1);
-                                should_update = true;
-                            }
-                        }
-                    }
-                    if should_update {
-                        self.update_commit_preview();
-                    }
-                }
-                ScreenTag::FileFilter => {
-                    let mut should_update = false;
-                    if let Screen::FileFilter(ref mut state) = self.screen {
-                        let is_wide = term_width >= 96;
-                        let max_popup_w = if is_wide { 136 } else { 76 };
-                        let popup_w = max_popup_w.min(term_width.saturating_sub(2));
-                        let popup_x = term_width.saturating_sub(popup_w) / 2;
-                        let inner_w = popup_w.saturating_sub(2);
-                        let split_x = popup_x
-                            .saturating_add(1)
-                            .saturating_add(inner_w.saturating_mul(45) / 100);
-                        if is_wide && mouse.column >= split_x {
-                            let total = state.preview_lines.len();
-                            state.preview_scroll = (state.preview_scroll.saturating_add(1))
-                                .min(total.saturating_sub(1));
-                        } else {
-                            let filtered = filter_commits(&state.files, state.input.value());
-                            let count = filtered.len();
-                            if count > 0 && state.selected_index.saturating_add(1) < count {
-                                state.selected_index = state.selected_index.saturating_add(1);
-                                should_update = true;
-                            }
-                        }
-                    }
-                    if should_update {
-                        self.update_file_preview();
-                    }
-                }
                 ScreenTag::Pager => {
                     if let Screen::Pager(ref mut state) = self.screen {
                         let total = state.lines.len();
@@ -755,7 +529,6 @@ impl App {
             SubMenuKind::Updates => 6,
             SubMenuKind::SelectiveUpdate => 3,
             SubMenuKind::Maintenance => 3,
-            SubMenuKind::GitHistory => 6,
         }
     }
 
@@ -816,8 +589,7 @@ impl App {
                         return_screen: Box::new(Screen::TopMenu),
                     });
                 } else {
-                    self.submenu_index = 0;
-                    self.screen = Screen::SubMenu(SubMenuKind::GitHistory);
+                    self.pending_external_task = ExternalTask::OpenGitClient;
                 }
             }
             _ => {
@@ -900,14 +672,6 @@ impl App {
             SubMenuKind::Maintenance => match index {
                 0 => self.start_clean_store(),
                 1 => self.start_generations_history(),
-                _ => self.screen = Screen::TopMenu,
-            },
-            SubMenuKind::GitHistory => match index {
-                0 => self.start_show_git_diff(),
-                1 => self.start_restore_flow(),
-                2 => self.start_hard_reset_flow(),
-                3 => self.start_soft_revert_flow(),
-                4 => self.start_trim_history_flow(),
                 _ => self.screen = Screen::TopMenu,
             },
         }
@@ -1126,184 +890,8 @@ impl App {
         }
     }
 
-    fn start_show_git_diff(&mut self) {
-        match git::get_diff(&self.flake_dir) {
-            Ok(diff) if diff.trim().is_empty() => {
-                self.screen = Screen::Result(ResultState {
-                    is_success: true,
-                    title: "NO UNCOMMITTED CHANGES".to_string(),
-                    message: "Working directory is clean.".to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-            }
-            Ok(diff) => {
-                let lines: Vec<String> = prettify_diff(&diff);
-                self.screen = Screen::Pager(PagerState {
-                    title: format!("{}  VIEWING CHANGES (git diff)", theme::ICON_DIFF),
-                    lines,
-                    scroll_offset: 0,
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-            }
-            Err(err) => {
-                self.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "FAILED TO GET GIT DIFF".to_string(),
-                    message: err.to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-            }
-        }
-    }
-
-    fn start_restore_flow(&mut self) {
-        match git::get_recent_commits(&self.flake_dir) {
-            Ok(commits) if !commits.is_empty() => {
-                self.screen = Screen::CommitFilter(CommitFilterState {
-                    header_title: "Select commit to restore a file or lines/hunks from".to_string(),
-                    flow: FilterFlow::Restore,
-                    commits,
-                    input: Input::default(),
-                    selected_index: 0,
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    preview_hash: String::new(),
-                    preview_lines: Vec::new(),
-                    preview_scroll: 0,
-                });
-                self.update_commit_preview();
-            }
-            Ok(_) => {
-                self.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "COMMIT HISTORY EMPTY".to_string(),
-                    message: "No commits found in git log.".to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-            }
-            Err(err) => {
-                self.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "FAILED TO READ GIT LOG".to_string(),
-                    message: err.to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-            }
-        }
-    }
-
-    fn start_hard_reset_flow(&mut self) {
-        match git::get_recent_commits(&self.flake_dir) {
-            Ok(commits) if !commits.is_empty() => {
-                self.screen = Screen::CommitFilter(CommitFilterState {
-                    header_title:
-                        "Select target commit → it will become HEAD, newer commits discarded"
-                            .to_string(),
-                    flow: FilterFlow::HardReset,
-                    commits,
-                    input: Input::default(),
-                    selected_index: 0,
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    preview_hash: String::new(),
-                    preview_lines: Vec::new(),
-                    preview_scroll: 0,
-                });
-                self.update_commit_preview();
-            }
-            Ok(_) => {
-                self.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "COMMIT HISTORY EMPTY".to_string(),
-                    message: "No commits found in git log.".to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-            }
-            Err(err) => {
-                self.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "FAILED TO READ GIT LOG".to_string(),
-                    message: err.to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-            }
-        }
-    }
-
-    fn start_soft_revert_flow(&mut self) {
-        match git::get_recent_commits(&self.flake_dir) {
-            Ok(commits) if !commits.is_empty() => {
-                self.screen = Screen::CommitFilter(CommitFilterState {
-                    header_title:
-                        "Select target commit → its state will be committed on top of history"
-                            .to_string(),
-                    flow: FilterFlow::SoftRevert,
-                    commits,
-                    input: Input::default(),
-                    selected_index: 0,
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    preview_hash: String::new(),
-                    preview_lines: Vec::new(),
-                    preview_scroll: 0,
-                });
-                self.update_commit_preview();
-            }
-            Ok(_) => {
-                self.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "COMMIT HISTORY EMPTY".to_string(),
-                    message: "No commits found in git log.".to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-            }
-            Err(err) => {
-                self.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "FAILED TO READ GIT LOG".to_string(),
-                    message: err.to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-            }
-        }
-    }
-
-    fn start_trim_history_flow(&mut self) {
-        match git::get_recent_commits(&self.flake_dir) {
-            Ok(commits) if !commits.is_empty() => {
-                self.screen = Screen::CommitFilter(CommitFilterState {
-                    header_title:
-                        "History will collapse to target commit while keeping current files intact"
-                            .to_string(),
-                    flow: FilterFlow::TrimHistory,
-                    commits,
-                    input: Input::default(),
-                    selected_index: 0,
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    preview_hash: String::new(),
-                    preview_lines: Vec::new(),
-                    preview_scroll: 0,
-                });
-                self.update_commit_preview();
-            }
-            Ok(_) => {
-                self.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "COMMIT HISTORY EMPTY".to_string(),
-                    message: "No commits found in git log.".to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-            }
-            Err(err) => {
-                self.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "FAILED TO READ GIT LOG".to_string(),
-                    message: err.to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                });
-            }
-        }
-    }
-
     fn handle_confirm_key(&mut self, key: KeyEvent) {
-        let (chosen_action, return_screen) = if let Screen::Confirm(ref mut state) = self.screen {
+        let chosen_action = if let Screen::Confirm(ref mut state) = self.screen {
             if key.code == KeyCode::Left
                 || key.code == KeyCode::Right
                 || key.code == KeyCode::Tab
@@ -1322,7 +910,7 @@ impl App {
             } else if self.config.keybindings.is_select(&key) {
                 if state.selected_button == 1 {
                     if let Some(sec) = state.on_secondary.take() {
-                        (sec, state.return_screen.clone())
+                        sec
                     } else if let Some(cancel_screen) = state.on_cancel_screen.take() {
                         self.screen = *cancel_screen;
                         return;
@@ -1331,7 +919,7 @@ impl App {
                         return;
                     }
                 } else {
-                    (state.on_confirm.clone(), state.return_screen.clone())
+                    state.on_confirm.clone()
                 }
             } else {
                 return;
@@ -1343,41 +931,6 @@ impl App {
         match chosen_action {
             PendingAction::CleanStore => {
                 self.pending_external_task = ExternalTask::CleanStore;
-            }
-            PendingAction::HardResetExecute(hash) => {
-                self.pending_external_task = ExternalTask::HardReset(hash);
-            }
-            PendingAction::TrimHistorySoftReset(hash) => {
-                let default_text = self
-                    .config
-                    .commit_templates
-                    .trim_history
-                    .replace("{hash}", &hash);
-                self.screen = Screen::InputModal(InputModalState {
-                    action_name: format!("Trim commit history to {hash}"),
-                    default_text,
-                    input: Input::default(),
-                    flow: InputFlow::TrimHistory(hash),
-                    return_screen,
-                });
-            }
-            PendingAction::RestoreFileExecute(hash, file) => {
-                self.pending_external_task = ExternalTask::RestoreFile(hash, file);
-            }
-            PendingAction::RestoreCommitAndSwitch(hash, file) => {
-                let default_text = self
-                    .config
-                    .commit_templates
-                    .restore_file
-                    .replace("{file}", &file.join(", "))
-                    .replace("{hash}", &hash);
-                self.screen = Screen::InputModal(InputModalState {
-                    action_name: format!("Restore {} from {hash}", file.join(", ")),
-                    default_text,
-                    input: Input::default(),
-                    flow: InputFlow::RestoreFile(hash, file),
-                    return_screen,
-                });
             }
             PendingAction::SelectiveUpdateLockfile(inputs) => {
                 self.pending_external_task = ExternalTask::SelectiveUpdateFlakeOnly(inputs);
@@ -1439,15 +992,6 @@ impl App {
             }
             InputFlow::FullCycle => {
                 self.pending_external_task = ExternalTask::FullCycleCommitAndSwitch(msg);
-            }
-            InputFlow::SoftRevert(hash) => {
-                self.pending_external_task = ExternalTask::SoftRevertCommitAndSwitch(hash, msg);
-            }
-            InputFlow::TrimHistory(hash) => {
-                self.pending_external_task = ExternalTask::TrimHistoryCommitAndPush(hash, msg);
-            }
-            InputFlow::RestoreFile(hash, file) => {
-                self.pending_external_task = ExternalTask::RestoreCommitAndSwitch(hash, file, msg);
             }
             InputFlow::SelectiveFullCycle(inputs) => {
                 self.pending_external_task =
@@ -1615,419 +1159,6 @@ impl App {
         });
     }
 
-    pub fn update_commit_preview(&mut self) {
-        if let Screen::CommitFilter(ref mut state) = self.screen {
-            let filtered = filter_commits(&state.commits, state.input.value());
-            let current_hash = if let Some((commit_str, _)) = filtered.get(state.selected_index) {
-                commit_str
-                    .split([' ', '│'])
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string()
-            } else {
-                String::new()
-            };
-
-            if current_hash != state.preview_hash {
-                state.preview_hash = current_hash.clone();
-                state.preview_scroll = 0;
-                if !current_hash.is_empty() {
-                    match git::get_commit_diff(&self.flake_dir, &current_hash) {
-                        Ok(diff) => {
-                            state.preview_lines = prettify_diff(&diff);
-                        }
-                        Err(err) => {
-                            state.preview_lines =
-                                vec![format!("Failed to load commit diff: {err}")];
-                        }
-                    }
-                } else {
-                    state.preview_lines = vec!["No commit selected".to_string()];
-                }
-            }
-        }
-    }
-
-    fn handle_commit_filter_key(&mut self, key: KeyEvent) {
-        let (action_to_take, filtered_count) =
-            if let Screen::CommitFilter(ref mut state) = self.screen {
-                let filtered = filter_commits(&state.commits, state.input.value());
-                let count = filtered.len();
-
-                if self.config.keybindings.is_clear_input(&key) {
-                    state.input.reset();
-                    state.selected_index = 0;
-                    (None, count)
-                } else if (key.modifiers.contains(KeyModifiers::CONTROL)
-                    && key.code == KeyCode::Char('c'))
-                    || self.config.keybindings.is_back(&key)
-                {
-                    let ret = *state.return_screen.clone();
-                    self.screen = ret;
-                    return;
-                } else if key.code == KeyCode::Up {
-                    if state.selected_index > 0 {
-                        state.selected_index = state.selected_index.saturating_sub(1);
-                    } else if count > 0 {
-                        state.selected_index = count.saturating_sub(1);
-                    }
-                    (None, count)
-                } else if key.code == KeyCode::Down {
-                    if count > 0 && state.selected_index.saturating_add(1) < count {
-                        state.selected_index = state.selected_index.saturating_add(1);
-                    } else {
-                        state.selected_index = 0;
-                    }
-                    (None, count)
-                } else if self.config.keybindings.is_page_up(&key) {
-                    state.preview_scroll = state.preview_scroll.saturating_sub(10);
-                    (None, count)
-                } else if self.config.keybindings.is_page_down(&key) {
-                    let total = state.preview_lines.len();
-                    state.preview_scroll =
-                        (state.preview_scroll.saturating_add(10)).min(total.saturating_sub(1));
-                    (None, count)
-                } else if self.config.keybindings.is_select(&key) {
-                    if count == 0 {
-                        (None, 0)
-                    } else if let Some((commit_str, _)) = filtered.get(state.selected_index) {
-                        let hash = commit_str
-                            .split([' ', '│'])
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        (
-                            Some((
-                                state.flow.clone(),
-                                hash,
-                                Box::new(*state.return_screen.clone()),
-                            )),
-                            count,
-                        )
-                    } else {
-                        (None, count)
-                    }
-                } else {
-                    state.input.handle_event(&Event::Key(key));
-                    state.selected_index = 0;
-                    let new_count = filter_commits(&state.commits, state.input.value()).len();
-                    (None, new_count)
-                }
-            } else {
-                return;
-            };
-
-        if let Some((flow, hash, ret)) = action_to_take {
-            if !hash.is_empty() {
-                self.submit_commit_filter(flow, hash, ret);
-            }
-        } else if filtered_count == 0 && self.config.keybindings.is_select(&key) {
-            // No action on enter when empty
-        } else {
-            self.update_commit_preview();
-        }
-    }
-
-    fn submit_commit_filter(
-        &mut self,
-        flow: FilterFlow,
-        selected_hash: String,
-        return_screen: Box<Screen>,
-    ) {
-        match flow {
-            FilterFlow::HardReset => {
-                self.screen = Screen::Confirm(ConfirmState {
-                    title: format!(
-                        "{}  WARNING: HARD ROLLBACK (GIT RESET --HARD)",
-                        theme::ICON_WARNING
-                    ),
-                    lines: vec![
-                        format!("Target commit: {selected_hash}"),
-                        format!(
-                            "Repository: {}",
-                            git::repository_root(&self.flake_dir)
-                                .unwrap_or_else(|_| self.flake_dir.display().to_string())
-                        ),
-                        format!(
-                            "All commits after {selected_hash} will be PERMANENTLY LOST in the whole repository!"
-                        ),
-                        "WARNING: Changes will be force-pushed to the remote repository!"
-                            .to_string(),
-                    ],
-                    affirmative_label: "Yes, Hard Reset".to_string(),
-                    negative_label: "Cancel".to_string(),
-                    selected_button: 1,
-                    is_danger: true,
-                    on_confirm: PendingAction::HardResetExecute(selected_hash),
-                    on_secondary: None,
-                    return_screen,
-                    on_cancel_screen: None,
-                });
-            }
-            FilterFlow::SoftRevert => {
-                let default_text = self
-                    .config
-                    .commit_templates
-                    .soft_revert
-                    .replace("{hash}", &selected_hash);
-                self.screen = Screen::InputModal(InputModalState {
-                    action_name: format!("Soft revert files to {selected_hash}"),
-                    default_text,
-                    input: Input::default(),
-                    flow: InputFlow::SoftRevert(selected_hash),
-                    return_screen,
-                });
-            }
-            FilterFlow::TrimHistory => {
-                if git::is_head_commit(&self.flake_dir, &selected_hash).unwrap_or(false) {
-                    self.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "CANNOT TRIM TO HEAD".to_string(),
-                        message: "The selected commit is already the latest commit (HEAD).\nSelect an earlier commit to collapse subsequent commits into."
-                            .to_string(),
-                        return_screen,
-                    });
-                    return;
-                }
-                self.screen = Screen::Confirm(ConfirmState {
-                    title: format!("{}  TRIM HISTORY (GIT RESET --SOFT)", theme::ICON_TRIM),
-                    lines: vec![
-                        format!("Target commit: {selected_hash}"),
-                        "Disk files remain untouched; commits after target will be squashed."
-                            .to_string(),
-                        "WARNING: Changes will be force-pushed to the remote repository!"
-                            .to_string(),
-                    ],
-                    affirmative_label: "Trim History".to_string(),
-                    negative_label: "Cancel".to_string(),
-                    selected_button: 1,
-                    is_danger: true,
-                    on_confirm: PendingAction::TrimHistorySoftReset(selected_hash),
-                    on_secondary: None,
-                    return_screen,
-                    on_cancel_screen: None,
-                });
-            }
-            FilterFlow::Restore => match git::get_commit_files(&self.flake_dir, &selected_hash) {
-                Ok(files) => {
-                    let mut all_items = vec![format!(
-                        "{} All files in commit (Interactive Line/Hunk Patch)",
-                        theme::ICON_PATCH
-                    )];
-                    all_items.extend(files);
-
-                    let prev_screen = Box::new(self.screen.clone());
-                    self.screen = Screen::FileFilter(FileFilterState {
-                        commit_hash: selected_hash,
-                        files: all_items,
-                        input: Input::default(),
-                        selected_index: 0,
-                        return_screen: prev_screen,
-                        preview_file: String::new(),
-                        preview_lines: Vec::new(),
-                        preview_scroll: 0,
-                    });
-                    self.update_file_preview();
-                }
-                Err(err) => {
-                    self.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "FAILED TO LIST COMMIT FILES".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    });
-                }
-            },
-        }
-    }
-
-    pub fn update_file_preview(&mut self) {
-        if let Screen::FileFilter(ref mut state) = self.screen {
-            let filtered = filter_commits(&state.files, state.input.value());
-            let current_file = if let Some((file_str, _)) = filtered.get(state.selected_index) {
-                file_str.clone()
-            } else {
-                String::new()
-            };
-
-            if current_file != state.preview_file {
-                state.preview_file = current_file.clone();
-                state.preview_scroll = 0;
-                if !current_file.is_empty() {
-                    if state.files.first() == Some(&current_file) {
-                        match git::get_commit_diff(&self.flake_dir, &state.commit_hash) {
-                            Ok(diff) => {
-                                state.preview_lines = prettify_diff(&diff);
-                            }
-                            Err(err) => {
-                                state.preview_lines =
-                                    vec![format!("Failed to load commit diff: {err}")];
-                            }
-                        }
-                    } else {
-                        match git::get_file_diff_from_commit(
-                            &self.flake_dir,
-                            &state.commit_hash,
-                            &current_file,
-                        ) {
-                            Ok(diff) => {
-                                state.preview_lines = prettify_diff(&diff);
-                            }
-                            Err(err) => {
-                                state.preview_lines =
-                                    vec![format!("Failed to load file diff: {err}")];
-                            }
-                        }
-                    }
-                } else {
-                    state.preview_lines = vec!["No file selected".to_string()];
-                }
-            }
-        }
-    }
-
-    fn handle_file_filter_key(&mut self, key: KeyEvent) {
-        let (action_to_take, filtered_count) =
-            if let Screen::FileFilter(ref mut state) = self.screen {
-                let filtered = filter_commits(&state.files, state.input.value());
-                let count = filtered.len();
-
-                if self.config.keybindings.is_clear_input(&key) {
-                    state.input.reset();
-                    state.selected_index = 0;
-                    (None, count)
-                } else if (key.modifiers.contains(KeyModifiers::CONTROL)
-                    && key.code == KeyCode::Char('c'))
-                    || self.config.keybindings.is_back(&key)
-                {
-                    self.screen = *state.return_screen.clone();
-                    return;
-                } else if key.code == KeyCode::Up {
-                    if state.selected_index > 0 {
-                        state.selected_index = state.selected_index.saturating_sub(1);
-                    } else if count > 0 {
-                        state.selected_index = count.saturating_sub(1);
-                    }
-                    (None, count)
-                } else if key.code == KeyCode::Down {
-                    if count > 0 && state.selected_index.saturating_add(1) < count {
-                        state.selected_index = state.selected_index.saturating_add(1);
-                    } else {
-                        state.selected_index = 0;
-                    }
-                    (None, count)
-                } else if self.config.keybindings.is_page_up(&key) {
-                    state.preview_scroll = state.preview_scroll.saturating_sub(10);
-                    (None, count)
-                } else if self.config.keybindings.is_page_down(&key) {
-                    let total = state.preview_lines.len();
-                    state.preview_scroll =
-                        (state.preview_scroll.saturating_add(10)).min(total.saturating_sub(1));
-                    (None, count)
-                } else if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && key.code == KeyCode::Char('p')
-                {
-                    if count > 0
-                        && let Some((file_str, _)) = filtered.get(state.selected_index)
-                    {
-                        let file_opt = if state.files.first() == Some(file_str) {
-                            None
-                        } else {
-                            Some(file_str.clone())
-                        };
-                        (Some((state.commit_hash.clone(), file_opt, true)), count)
-                    } else {
-                        (None, 0)
-                    }
-                } else if self.config.keybindings.is_select(&key) {
-                    if count == 0 {
-                        (None, 0)
-                    } else if let Some((file_str, _)) = filtered.get(state.selected_index) {
-                        if state.files.first() == Some(file_str) {
-                            (Some((state.commit_hash.clone(), None, true)), count)
-                        } else {
-                            (
-                                Some((state.commit_hash.clone(), Some(file_str.clone()), false)),
-                                count,
-                            )
-                        }
-                    } else {
-                        (None, count)
-                    }
-                } else {
-                    state.input.handle_event(&Event::Key(key));
-                    state.selected_index = 0;
-                    let new_count = filter_commits(&state.files, state.input.value()).len();
-                    (None, new_count)
-                }
-            } else {
-                return;
-            };
-
-        if let Some((hash, file_opt, is_patch)) = action_to_take {
-            let has_parent = git::has_parent_commit(&self.flake_dir, &hash).unwrap_or(false);
-            let is_head = git::is_head_commit(&self.flake_dir, &hash).unwrap_or(false);
-            let is_rollback = if let Some(ref file) = file_opt {
-                is_head
-                    && git::is_file_identical_to_head(&self.flake_dir, &hash, file).unwrap_or(false)
-                    && has_parent
-            } else {
-                is_head
-                    && git::is_commit_identical_to_head(&self.flake_dir, &hash).unwrap_or(false)
-                    && has_parent
-            };
-            let target_ref = if is_rollback {
-                format!("{hash}~1")
-            } else {
-                hash.clone()
-            };
-
-            if is_patch {
-                self.pending_external_task = ExternalTask::RestorePatch(target_ref, file_opt);
-            } else if let Some(file) = file_opt {
-                let (title, line_desc, button_label) = if is_rollback {
-                    (
-                        format!("{}  ROLLBACK FILE: {}", theme::ICON_SOFT_REVERT, file),
-                        format!(
-                            "Revert changes to '{file}' made in {hash} (restore from parent commit {target_ref})?"
-                        ),
-                        "Rollback File".to_string(),
-                    )
-                } else {
-                    (
-                        format!("{}  RESTORE FILE: {}", theme::ICON_FILE, file),
-                        format!("Overwrite '{file}' with the version from snapshot {target_ref}?"),
-                        "Restore Entire File".to_string(),
-                    )
-                };
-
-                self.screen = Screen::Confirm(ConfirmState {
-                    title,
-                    lines: vec![
-                        format!("Target: {target_ref}"),
-                        line_desc,
-                        "Any uncommitted working changes in this file will be replaced."
-                            .to_string(),
-                    ],
-                    affirmative_label: button_label,
-                    negative_label: "Cancel".to_string(),
-                    selected_button: 0,
-                    is_danger: false,
-                    on_confirm: PendingAction::RestoreFileExecute(target_ref, file),
-                    on_secondary: None,
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::GitHistory)),
-                    on_cancel_screen: None,
-                });
-            }
-        } else if filtered_count == 0 && self.config.keybindings.is_select(&key) {
-            // No action
-        } else {
-            self.update_file_preview();
-        }
-    }
-
     fn handle_pager_key(&mut self, key: KeyEvent) {
         if let Screen::Pager(ref mut state) = self.screen {
             let total = state.lines.len();
@@ -2082,86 +1213,9 @@ impl App {
     }
 }
 
-/// Simple subsequence fuzzy matching that returns matched character indices.
-pub fn filter_commits(commits: &[String], query: &str) -> Vec<(String, Vec<usize>)> {
-    if query.trim().is_empty() {
-        return commits.iter().map(|c| (c.clone(), Vec::new())).collect();
-    }
-
-    let query_lower: Vec<char> = query.to_lowercase().chars().collect();
-    let mut results = Vec::new();
-
-    for commit in commits {
-        let mut q_idx = 0;
-        let mut matched_indices = Vec::new();
-
-        for (c_idx, c) in commit.chars().enumerate() {
-            if query_lower
-                .get(q_idx)
-                .is_some_and(|query| c.to_lowercase().any(|lc| lc == *query))
-            {
-                matched_indices.push(c_idx);
-                q_idx = q_idx.saturating_add(1);
-            }
-        }
-
-        if q_idx == query_lower.len() {
-            results.push((commit.clone(), matched_indices));
-        }
-    }
-
-    results
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_filter_commits_empty_query() {
-        let commits = vec![
-            "2b813b0 │ 2 hours ago │ Initial commit".to_string(),
-            "f68bd3b │ 1 hour ago │ Translate menu".to_string(),
-        ];
-        let result = filter_commits(&commits, "");
-        assert_eq!(result.len(), 2);
-        assert!(result[0].1.is_empty());
-        assert!(result[1].1.is_empty());
-    }
-
-    #[test]
-    fn test_filter_commits_matching() {
-        let commits = vec![
-            "2b813b0 │ 2 hours ago │ Initial commit".to_string(),
-            "f68bd3b │ 1 hour ago │ Translate menu".to_string(),
-        ];
-        let result = filter_commits(&commits, "trans");
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].0, "f68bd3b │ 1 hour ago │ Translate menu");
-        assert!(!result[0].1.is_empty());
-    }
-
-    #[test]
-    fn test_filter_commits_no_match() {
-        let commits = vec!["2b813b0 │ 2 hours ago │ Initial commit".to_string()];
-        let result = filter_commits(&commits, "nonexistent");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_filter_commits_unicode() {
-        let commits = vec![
-            "1234567 │ 1 hour ago │ Исправление конфигурации".to_string(),
-            "abcdef0 │ 2 hours ago │ Update README".to_string(),
-        ];
-        let result = filter_commits(&commits, "исправ");
-        assert_eq!(result.len(), 1);
-        assert_eq!(
-            result[0].0,
-            "1234567 │ 1 hour ago │ Исправление конфигурации"
-        );
-        assert_eq!(result[0].1.len(), 6);
-    }
 
     #[test]
     fn test_app_initial_state() {
@@ -2230,272 +1284,6 @@ mod tests {
         // Press 'q' on Top menu -> should_quit
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         assert!(app.should_quit);
-    }
-
-    #[test]
-    fn test_commit_filter_preview_scroll() {
-        let mut app = App::new().unwrap();
-        app.screen = Screen::CommitFilter(CommitFilterState {
-            header_title: "Test header".to_string(),
-            flow: FilterFlow::HardReset,
-            commits: vec![
-                "1234567 │ 1 hour ago │ Initial commit".to_string(),
-                "abcdef0 │ 2 hours ago │ Second commit".to_string(),
-            ],
-            input: Input::default(),
-            selected_index: 0,
-            return_screen: Box::new(Screen::TopMenu),
-            preview_hash: "1234567".to_string(),
-            preview_lines: (0..50).map(|i| format!("diff line {i}")).collect(),
-            preview_scroll: 0,
-        });
-
-        // PageDown scrolls preview by 10 lines
-        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
-        if let Screen::CommitFilter(ref state) = app.screen {
-            assert_eq!(state.preview_scroll, 10);
-        } else {
-            panic!("Expected CommitFilter screen");
-        }
-
-        // PageUp scrolls back
-        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
-        if let Screen::CommitFilter(ref state) = app.screen {
-            assert_eq!(state.preview_scroll, 0);
-        } else {
-            panic!("Expected CommitFilter screen");
-        }
-    }
-
-    #[test]
-    fn test_commit_filter_mouse_scroll_commits() {
-        let mut app = App::new().unwrap();
-        app.screen = Screen::CommitFilter(CommitFilterState {
-            header_title: "Test header".to_string(),
-            flow: FilterFlow::HardReset,
-            commits: vec![
-                "1234567 │ 1 hour ago │ Initial commit".to_string(),
-                "abcdef0 │ 2 hours ago │ Second commit".to_string(),
-                "7654321 │ 3 hours ago │ Third commit".to_string(),
-            ],
-            input: Input::default(),
-            selected_index: 0,
-            return_screen: Box::new(Screen::TopMenu),
-            preview_hash: "1234567".to_string(),
-            preview_lines: vec!["diff line".to_string()],
-            preview_scroll: 0,
-        });
-
-        // Mouse scroll down over the left pane (column 20) moves by exactly 1 commit
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: 20,
-                row: 10,
-                modifiers: KeyModifiers::NONE,
-            },
-            120,
-        );
-        if let Screen::CommitFilter(ref state) = app.screen {
-            assert_eq!(state.selected_index, 1);
-        }
-
-        // Another scroll down moves by 1 again
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: 20,
-                row: 10,
-                modifiers: KeyModifiers::NONE,
-            },
-            120,
-        );
-        if let Screen::CommitFilter(ref state) = app.screen {
-            assert_eq!(state.selected_index, 2);
-        }
-
-        // Scroll up moves back by 1 commit
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::ScrollUp,
-                column: 20,
-                row: 10,
-                modifiers: KeyModifiers::NONE,
-            },
-            120,
-        );
-        if let Screen::CommitFilter(ref state) = app.screen {
-            assert_eq!(state.selected_index, 1);
-        }
-    }
-
-    #[test]
-    fn test_commit_filter_mouse_scroll_preview() {
-        let mut app = App::new().unwrap();
-        app.screen = Screen::CommitFilter(CommitFilterState {
-            header_title: "Test header".to_string(),
-            flow: FilterFlow::HardReset,
-            commits: vec!["1234567 │ 1 hour ago │ Initial commit".to_string()],
-            input: Input::default(),
-            selected_index: 0,
-            return_screen: Box::new(Screen::TopMenu),
-            preview_hash: "1234567".to_string(),
-            preview_lines: (0..50).map(|i| format!("diff line {i}")).collect(),
-            preview_scroll: 0,
-        });
-
-        // Mouse scroll down over the right pane (column 80 in 120-wide terminal) scrolls diff preview
-        app.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: 80,
-                row: 10,
-                modifiers: KeyModifiers::NONE,
-            },
-            120,
-        );
-        if let Screen::CommitFilter(ref state) = app.screen {
-            assert_eq!(state.preview_scroll, 1);
-            assert_eq!(state.selected_index, 0);
-        }
-    }
-
-    #[test]
-    fn test_file_filter_navigation_and_selection() {
-        let mut app = App::new().unwrap();
-        app.screen = Screen::FileFilter(FileFilterState {
-            commit_hash: "abcdef1".to_string(),
-            files: vec![
-                "All files in commit (Interactive Line/Hunk Patch)".to_string(),
-                "configuration.nix".to_string(),
-                "flake.nix".to_string(),
-            ],
-            input: Input::default(),
-            selected_index: 0,
-            return_screen: Box::new(Screen::TopMenu),
-            preview_file: String::new(),
-            preview_lines: Vec::new(),
-            preview_scroll: 0,
-        });
-
-        // Down arrow moves to configuration.nix
-        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        if let Screen::FileFilter(ref state) = app.screen {
-            assert_eq!(state.selected_index, 1);
-        }
-
-        // Enter on configuration.nix opens Confirm modal
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(app.screen, Screen::Confirm(_)));
-        if let Screen::Confirm(ref state) = app.screen {
-            assert!(
-                matches!(state.on_confirm, PendingAction::RestoreFileExecute(ref h, ref f) if h == "abcdef1" && f == "configuration.nix")
-            );
-        }
-    }
-
-    #[test]
-    fn test_file_filter_patch_all_files() {
-        let mut app = App::new().unwrap();
-        app.screen = Screen::FileFilter(FileFilterState {
-            commit_hash: "abcdef1".to_string(),
-            files: vec![
-                "All files in commit (Interactive Line/Hunk Patch)".to_string(),
-                "configuration.nix".to_string(),
-            ],
-            input: Input::default(),
-            selected_index: 0,
-            return_screen: Box::new(Screen::TopMenu),
-            preview_file: String::new(),
-            preview_lines: Vec::new(),
-            preview_scroll: 0,
-        });
-
-        // Enter on index 0 (All files in commit) triggers RestorePatch
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(
-            app.pending_external_task,
-            ExternalTask::RestorePatch(ref h, None) if h == "abcdef1"
-        ));
-    }
-
-    #[test]
-    fn test_file_filter_ctrl_p_shortcut() {
-        let mut app = App::new().unwrap();
-        app.screen = Screen::FileFilter(FileFilterState {
-            commit_hash: "abcdef1".to_string(),
-            files: vec![
-                "All files in commit (Interactive Line/Hunk Patch)".to_string(),
-                "configuration.nix".to_string(),
-            ],
-            input: Input::default(),
-            selected_index: 1,
-            return_screen: Box::new(Screen::TopMenu),
-            preview_file: String::new(),
-            preview_lines: Vec::new(),
-            preview_scroll: 0,
-        });
-
-        // Ctrl-p on configuration.nix triggers RestorePatch with Some("configuration.nix")
-        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
-        assert!(matches!(
-            app.pending_external_task,
-            ExternalTask::RestorePatch(ref h, Some(ref f)) if h == "abcdef1" && f == "configuration.nix"
-        ));
-    }
-
-    #[test]
-    fn test_file_filter_esc_returns() {
-        let mut app = App::new().unwrap();
-        app.screen = Screen::FileFilter(FileFilterState {
-            commit_hash: "abcdef1".to_string(),
-            files: vec!["configuration.nix".to_string()],
-            input: Input::default(),
-            selected_index: 0,
-            return_screen: Box::new(Screen::TopMenu),
-            preview_file: String::new(),
-            preview_lines: Vec::new(),
-            preview_scroll: 0,
-        });
-
-        // Esc returns to return_screen (TopMenu)
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(matches!(app.screen, Screen::TopMenu));
-    }
-
-    #[test]
-    fn test_file_filter_head_rollback() {
-        let repo_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        if !crate::actions::is_git_repo(repo_dir)
-            || !git::has_parent_commit(repo_dir, "HEAD").unwrap_or(false)
-        {
-            return;
-        }
-
-        let mut app = App::new().unwrap();
-        app.screen = Screen::FileFilter(FileFilterState {
-            commit_hash: "HEAD".to_string(),
-            files: vec![
-                "All files in commit (Interactive Line/Hunk Patch)".to_string(),
-                "configuration.nix".to_string(),
-            ],
-            input: Input::default(),
-            selected_index: 1,
-            return_screen: Box::new(Screen::TopMenu),
-            preview_file: String::new(),
-            preview_lines: Vec::new(),
-            preview_scroll: 0,
-        });
-
-        // Enter on configuration.nix when commit is HEAD targets HEAD~1 for rollback
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(app.screen, Screen::Confirm(_)));
-        if let Screen::Confirm(ref state) = app.screen {
-            assert!(state.title.contains("ROLLBACK FILE"));
-            assert!(
-                matches!(state.on_confirm, PendingAction::RestoreFileExecute(ref h, ref f) if h == "HEAD~1" && f == "configuration.nix")
-            );
-        }
     }
 
     #[test]
@@ -2966,26 +1754,28 @@ mod tests {
     }
 
     #[test]
-    fn test_trim_history_flow() {
+    fn test_git_menu_item_opens_external_client() {
         let mut app = App::new().unwrap();
-        let target_hash = "abcdef12".to_string();
-        app.screen = Screen::InputModal(InputModalState {
-            action_name: format!("Trim commit history to {target_hash}"),
-            default_text: "default commit msg".to_string(),
-            input: Input::default(),
-            flow: InputFlow::TrimHistory(target_hash.clone()),
-            return_screen: Box::new(Screen::TopMenu),
-        });
-
-        for c in "minecraft server".chars() {
-            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-        }
-
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.is_git = true;
+        app.config.keybindings.enable_quick_digits = true;
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
         assert!(matches!(
             app.pending_external_task,
-            ExternalTask::TrimHistoryCommitAndPush(ref h, ref m)
-                if h == &target_hash && m == "minecraft server"
+            ExternalTask::OpenGitClient
         ));
+        assert!(matches!(
+            ExternalTask::OpenGitClient.return_screen(),
+            Screen::TopMenu
+        ));
+    }
+
+    #[test]
+    fn test_git_menu_item_without_repository_reports_error() {
+        let mut app = App::new().unwrap();
+        app.is_git = false;
+        app.config.keybindings.enable_quick_digits = true;
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert!(matches!(app.pending_external_task, ExternalTask::None));
+        assert!(matches!(app.screen, Screen::Result(_)));
     }
 }
