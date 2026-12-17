@@ -1,19 +1,10 @@
-/// Expands a leading tilde (~) in a path string to the current user home directory.
-pub fn expand_tilde(path_str: &str) -> PathBuf {
-    if let Some(stripped) = path_str.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(stripped);
-        }
-    } else if path_str == "~"
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home);
-    }
-    PathBuf::from(path_str)
-}
-
+//! Flake discovery and the subprocess helpers every operation is built on.
 pub mod git;
+pub mod lock;
 pub mod nix;
+mod nix_syntax;
+
+pub use nix_syntax::attribute_names as parse_nix_attribute_names;
 
 use anyhow::{Context, Result};
 use crossterm::{
@@ -29,17 +20,146 @@ use std::time::Duration;
 
 use crate::config::Config;
 
-/// Context and configuration of the active NixOS Flake.
+/// Expands a leading tilde (~) in a path string to the current user home directory.
+pub fn expand_tilde(path_str: &str) -> PathBuf {
+    if let Some(stripped) = path_str.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(stripped);
+        }
+    } else if path_str == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    PathBuf::from(path_str)
+}
+
+/// What a flake output configures: the whole system or one user's Home Manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Nixos,
+    Home,
+}
+
+impl TargetKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nixos => "nixos",
+            Self::Home => "home",
+        }
+    }
+}
+
+/// One buildable configuration of the flake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub kind: TargetKind,
+    pub name: String,
+}
+
+impl Target {
+    pub fn nixos(name: &str) -> Self {
+        Self {
+            kind: TargetKind::Nixos,
+            name: name.to_string(),
+        }
+    }
+
+    pub fn home(name: &str) -> Self {
+        Self {
+            kind: TargetKind::Home,
+            name: name.to_string(),
+        }
+    }
+
+    /// Short form such as `nixos:home` used in messages and commit subjects.
+    pub fn display(&self) -> String {
+        format!("{}:{}", self.kind.label(), self.name)
+    }
+}
+
+/// Context and configuration of the active flake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlakeContext {
+    /// Local checkout; for a remote flake this is only the working directory.
     pub flake_dir: PathBuf,
-    pub flake_target: String,
+    /// Flake reference without the `#` selector, e.g. `/etc/nixos` or `github:me/cfg`.
+    pub flake_ref: String,
+    pub is_remote: bool,
+    pub nixos_hosts: Vec<String>,
+    pub home_configs: Vec<String>,
+    pub target: Target,
     pub is_git: bool,
     pub needs_sudo: bool,
 }
 
-mod nix_syntax;
-pub use nix_syntax::attribute_names as parse_nix_attribute_names;
+/// Command line selections that take precedence over the configuration file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Overrides {
+    pub flake: Option<String>,
+    pub host: Option<String>,
+    pub home: bool,
+}
+
+/// Quote an attribute name for an installable unless it is a plain identifier.
+fn attr_name(name: &str) -> String {
+    let plain = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\''));
+    if plain {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+impl FlakeContext {
+    /// Classic `ref#name` form accepted by nixos-rebuild and home-manager.
+    pub fn flake_target(&self) -> String {
+        format!("{}#{}", self.flake_ref, self.target.name)
+    }
+
+    /// Flake reference for a committed revision, or the working tree when `rev` is None.
+    pub fn flake_ref_at(&self, rev: Option<&str>) -> String {
+        match rev {
+            Some(rev) if !self.is_remote => {
+                format!("git+file://{}?rev={rev}", self.flake_dir.display())
+            }
+            _ => self.flake_ref.clone(),
+        }
+    }
+
+    /// The derivation that `nix build` must realise for a target.
+    pub fn installable(&self, target: &Target, rev: Option<&str>) -> String {
+        let reference = self.flake_ref_at(rev);
+        let name = attr_name(&target.name);
+        match target.kind {
+            TargetKind::Nixos => {
+                format!("{reference}#nixosConfigurations.{name}.config.system.build.toplevel")
+            }
+            TargetKind::Home => format!("{reference}#homeConfigurations.{name}.activationPackage"),
+        }
+    }
+
+    /// Every configuration the flake declares statically, system configurations first.
+    pub fn targets(&self) -> Vec<Target> {
+        let mut targets: Vec<Target> = self.nixos_hosts.iter().map(|h| Target::nixos(h)).collect();
+        targets.extend(self.home_configs.iter().map(|h| Target::home(h)));
+        if !targets.contains(&self.target) {
+            targets.insert(0, self.target.clone());
+        }
+        targets
+    }
+
+    /// Local, mutable checkouts can be updated and committed; remote references cannot.
+    pub fn can_modify(&self) -> bool {
+        !self.is_remote
+    }
+}
 
 /// Strips comments (# and //) and quoted strings (" ... ") to prevent brace tracking errors.
 pub fn strip_nix_comments_and_strings(line: &str) -> String {
@@ -65,11 +185,20 @@ pub fn strip_nix_comments_and_strings(line: &str) -> String {
     out
 }
 
-pub fn fallback_parse_flake_configs(content: &str) -> Vec<String> {
+fn brace_counts(line: &str) -> (usize, usize) {
+    let clean = strip_nix_comments_and_strings(line);
+    let opens = clean.chars().filter(|&c| c == '{').count();
+    let closes = clean.chars().filter(|&c| c == '}').count();
+    (opens, closes)
+}
+
+/// Line-based discovery for files the AST parser rejects, e.g. while being edited.
+pub fn fallback_parse_flake_configs(content: &str, scope: &str) -> Vec<String> {
     let mut configs = Vec::new();
     let mut in_configs_block = false;
     let mut in_pending_brace = false;
     let mut brace_depth: usize = 0;
+    let dotted = format!("{scope}.");
 
     for line in content.lines() {
         let trimmed = line.trim();
@@ -77,7 +206,7 @@ pub fn fallback_parse_flake_configs(content: &str) -> Vec<String> {
             continue;
         }
 
-        if let Some((_, rest)) = trimmed.split_once("nixosConfigurations.") {
+        if let Some((_, rest)) = trimmed.split_once(dotted.as_str()) {
             let name: String = if let Some(unquoted) = rest.strip_prefix('"') {
                 unquoted.chars().take_while(|c| *c != '"').collect()
             } else {
@@ -91,13 +220,11 @@ pub fn fallback_parse_flake_configs(content: &str) -> Vec<String> {
         }
 
         if !in_configs_block {
-            if trimmed.starts_with("nixosConfigurations")
+            if trimmed.starts_with(scope)
                 && (trimmed.contains('=') || trimmed.contains('{'))
-                && !trimmed.starts_with("nixosConfigurations.")
+                && !trimmed.starts_with(dotted.as_str())
             {
-                let clean = strip_nix_comments_and_strings(trimmed);
-                let opens = clean.chars().filter(|&c| c == '{').count();
-                let closes = clean.chars().filter(|&c| c == '}').count();
+                let (opens, closes) = brace_counts(trimmed);
                 if opens > 0 {
                     in_configs_block = true;
                     brace_depth = opens.saturating_sub(closes);
@@ -105,9 +232,7 @@ pub fn fallback_parse_flake_configs(content: &str) -> Vec<String> {
                     in_pending_brace = true;
                 }
             } else if in_pending_brace {
-                let clean = strip_nix_comments_and_strings(trimmed);
-                let opens = clean.chars().filter(|&c| c == '{').count();
-                let closes = clean.chars().filter(|&c| c == '}').count();
+                let (opens, closes) = brace_counts(trimmed);
                 if opens > 0 {
                     in_configs_block = true;
                     in_pending_brace = false;
@@ -115,17 +240,14 @@ pub fn fallback_parse_flake_configs(content: &str) -> Vec<String> {
                 }
             }
         } else {
-            let clean = strip_nix_comments_and_strings(trimmed);
-            let opens = clean.chars().filter(|&c| c == '{').count();
-            let closes = clean.chars().filter(|&c| c == '}').count();
-
+            let (opens, closes) = brace_counts(trimmed);
             if brace_depth == 1
                 && let Some((name_part, _)) = trimmed.split_once('=')
             {
                 let clean_name = name_part.trim().trim_matches('"');
                 let valid_name: String = clean_name
                     .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                    .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '@' | '.'))
                     .collect();
                 if !valid_name.is_empty() && !configs.contains(&valid_name) {
                     configs.push(valid_name);
@@ -141,12 +263,17 @@ pub fn fallback_parse_flake_configs(content: &str) -> Vec<String> {
     configs
 }
 
-/// Best-effort host discovery: AST parser first, resilient heuristic fallback second.
-pub fn parse_flake_configs(content: &str) -> Vec<String> {
-    match parse_nix_attribute_names(content, "nixosConfigurations") {
+/// Best-effort discovery of `<scope>.<name>`: AST parser first, heuristic fallback second.
+pub fn parse_flake_outputs(content: &str, scope: &str) -> Vec<String> {
+    match parse_nix_attribute_names(content, scope) {
         Ok(names) if !names.is_empty() => names,
-        _ => fallback_parse_flake_configs(content),
+        _ => fallback_parse_flake_configs(content, scope),
     }
+}
+
+/// System configurations declared in `flake.nix`.
+pub fn parse_flake_configs(content: &str) -> Vec<String> {
+    parse_flake_outputs(content, "nixosConfigurations")
 }
 
 /// Checks if a given directory is a Git repository.
@@ -167,39 +294,30 @@ pub fn is_git_repo(dir: &Path) -> bool {
 
 /// Checks if file/git operations in this directory require `sudo` privileges.
 pub fn check_needs_sudo(dir: &Path) -> bool {
-    // If owned by root and current process is not root, we need sudo
-    if let Ok(meta) = std::fs::metadata(dir) {
-        let is_root_owned = meta.uid() == 0;
-        let current_uid = libc_getuid();
-        if is_root_owned && current_uid != 0 {
-            return true;
-        }
+    if let Ok(meta) = std::fs::metadata(dir)
+        && meta.uid() == 0
+        && libc_getuid() != 0
+    {
+        return true;
     }
-
-    if dir.starts_with("/etc") {
-        return libc_getuid() != 0;
-    }
-
-    false
+    dir.starts_with("/etc") && libc_getuid() != 0
 }
 
-fn libc_getuid() -> u32 {
-    #[cfg(unix)]
-    {
-        // SAFETY: POSIX getuid() takes no arguments, cannot fail, and has no memory side effects.
-        unsafe extern "C" {
-            fn getuid() -> u32;
-        }
-        // SAFETY: Calling POSIX getuid() has no preconditions and is always safe.
-        unsafe { getuid() }
+pub fn libc_getuid() -> u32 {
+    // SAFETY: POSIX getuid() takes no arguments, cannot fail, and has no memory side effects.
+    unsafe extern "C" {
+        fn getuid() -> u32;
     }
-    #[cfg(not(unix))]
-    {
-        1000
-    }
+    // SAFETY: Calling POSIX getuid() has no preconditions and is always safe.
+    unsafe { getuid() }
 }
 
-/// Select the first actual flake, retaining dynamically defined user configurations.
+/// Whether system activation must be elevated with sudo.
+pub fn is_root() -> bool {
+    libc_getuid() == 0
+}
+
+/// Select the first actual flake among the usual configuration locations.
 pub fn discover_flake_dir() -> Result<PathBuf> {
     let mut candidates = vec![std::env::current_dir()?];
     if let Some(home) = std::env::var_os("HOME") {
@@ -218,48 +336,54 @@ pub fn discover_flake_dir() -> Result<PathBuf> {
         .find(|dir| dir.join("flake.nix").is_file())
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "No flake.nix found. Set FLAKER_DIR or FLAKER_TARGET to select a configuration."
+                "No flake.nix found. Set FLAKER_DIR or FLAKER_TARGET, or pass --flake <path>."
             )
         })
 }
 
-/// Resolves the flake target string (e.g. "/etc/nixos#hostname" or "~/dotfiles#user") for a directory.
-pub fn resolve_target_for_dir(dir: &Path) -> String {
-    let host = whoami::fallible::hostname().unwrap_or_default();
-    let user = whoami::fallible::username().unwrap_or_default();
-    let dir_str = dir.display().to_string();
+fn hostname() -> String {
+    whoami::fallible::hostname().unwrap_or_default()
+}
 
-    let flake_file = dir.join("flake.nix");
-    if let Ok(content) = std::fs::read_to_string(&flake_file) {
-        let configs = parse_flake_configs(&content);
+fn username() -> String {
+    whoami::fallible::username().unwrap_or_default()
+}
 
-        // Priority 1: Configuration matching system hostname
-        if !host.is_empty() && configs.iter().any(|c| c == &host) {
-            return format!("{dir_str}#{host}");
-        }
-
-        // Priority 2: Configuration matching current username
-        if !user.is_empty() && configs.iter().any(|c| c == &user) {
-            return format!("{dir_str}#{user}");
-        }
-
-        // Priority 3: Explicit "default" configuration
-        if configs.iter().any(|c| c == "default") {
-            return format!("{dir_str}#default");
-        }
-
-        // Priority 4: If only one configuration is defined, use it
-        if configs.len() == 1 {
-            return format!(
-                "{dir_str}#{}",
-                configs.first().map(String::as_str).unwrap_or("")
-            );
-        }
+/// Choose the system configuration that describes this machine.
+pub fn pick_host(configs: &[String]) -> String {
+    let host = hostname();
+    let user = username();
+    let found = |name: &str| !name.is_empty() && configs.iter().any(|c| c == name);
+    if found(&host) {
+        return host;
     }
+    if found(&user) {
+        return user;
+    }
+    if found("default") {
+        return "default".to_string();
+    }
+    if let [only] = configs {
+        return only.clone();
+    }
+    if host.is_empty() {
+        "nixos".to_string()
+    } else {
+        host
+    }
+}
 
-    // Default fallback to hostname
-    let fallback = if host.is_empty() { "nixos" } else { &host };
-    format!("{dir_str}#{fallback}")
+/// Choose the Home Manager configuration of the current user, if the flake has one.
+pub fn pick_home(configs: &[String]) -> Option<String> {
+    let user = username();
+    let candidates = [format!("{user}@{}", hostname()), user];
+    candidates
+        .into_iter()
+        .find(|name| configs.contains(name))
+        .or_else(|| match configs {
+            [only] => Some(only.clone()),
+            _ => None,
+        })
 }
 
 /// Remote targets have no local worktree to update, commit or reset.
@@ -282,59 +406,96 @@ fn absolute_flake_dir(path: &str) -> Result<PathBuf> {
         .with_context(|| format!("Cannot access flake directory {}", absolute.display()))
 }
 
-pub fn detect_flake_context(config: &Config) -> Result<FlakeContext> {
-    let target_override = std::env::var("FLAKER_TARGET")
-        .or_else(|_| std::env::var("FLAKE_TARGET"))
-        .ok()
-        .filter(|target| !target.trim().is_empty())
+fn non_empty_env(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| std::env::var(name).ok())
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Find the flake and the configuration to operate on.
+///
+/// Precedence: command line, `FLAKER_TARGET`/`FLAKER_DIR`, then the configuration file.
+pub fn detect_flake_context_with(config: &Config, overrides: &Overrides) -> Result<FlakeContext> {
+    let explicit = overrides
+        .flake
+        .clone()
+        .or_else(|| non_empty_env(&["FLAKER_TARGET", "FLAKE_TARGET", "NH_FLAKE"]))
+        .or_else(|| non_empty(&config.general.flake_target))
         .or_else(|| {
-            (!config.general.flake_target.trim().is_empty())
-                .then(|| config.general.flake_target.trim().to_string())
+            non_empty_env(&["FLAKER_DIR", "FLAKE_DIR"])
+                .or_else(|| non_empty(&config.general.flake_dir))
         });
-    if let Some(target) = target_override {
-        if is_remote_target(&target) {
-            return Ok(FlakeContext {
-                flake_dir: std::env::current_dir()?,
-                flake_target: target,
-                is_git: false,
-                needs_sudo: false,
-            });
-        }
-        let (path, selector) = target
-            .split_once('#')
-            .map_or((target.as_str(), None), |(path, selector)| {
-                (path, Some(selector))
-            });
-        let path = path.strip_prefix("path:").unwrap_or(path);
-        let dir = absolute_flake_dir(if path.is_empty() { "." } else { path })?;
-        let flake_target = match selector {
-            Some(selector) if !selector.is_empty() => format!("{}#{selector}", dir.display()),
-            _ => resolve_target_for_dir(&dir),
+
+    let (reference, selector) = match &explicit {
+        Some(target) => match target.split_once('#') {
+            Some((reference, selector)) => (Some(reference.to_string()), non_empty(selector)),
+            None => (Some(target.clone()), None),
+        },
+        None => (None, None),
+    };
+    let selector = overrides.host.clone().or(selector);
+
+    if let Some(reference) = reference.as_deref()
+        && is_remote_target(reference)
+    {
+        let name = selector.unwrap_or_else(|| pick_host(&[]));
+        let target = if overrides.home {
+            Target::home(&name)
+        } else {
+            Target::nixos(&name)
+        };
+        let (nixos_hosts, home_configs) = match target.kind {
+            TargetKind::Nixos => (vec![name], Vec::new()),
+            TargetKind::Home => (Vec::new(), vec![name]),
         };
         return Ok(FlakeContext {
-            is_git: is_git_repo(&dir),
-            needs_sudo: check_needs_sudo(&dir),
-            flake_dir: dir,
-            flake_target,
+            flake_dir: std::env::current_dir()?,
+            flake_ref: reference.to_string(),
+            is_remote: true,
+            nixos_hosts,
+            home_configs,
+            target,
+            is_git: false,
+            needs_sudo: false,
         });
     }
-    let directory = std::env::var("FLAKER_DIR")
-        .or_else(|_| std::env::var("FLAKE_DIR"))
-        .ok()
-        .filter(|path| !path.trim().is_empty())
-        .or_else(|| {
-            (!config.general.flake_dir.trim().is_empty())
-                .then(|| config.general.flake_dir.trim().to_string())
-        });
-    let dir = match directory {
-        Some(path) => absolute_flake_dir(&path)?,
+
+    let dir = match reference.as_deref() {
+        Some(path) => {
+            let path = path.strip_prefix("path:").unwrap_or(path);
+            absolute_flake_dir(if path.is_empty() { "." } else { path })?
+        }
         None => discover_flake_dir()?,
     };
+    let content = std::fs::read_to_string(dir.join("flake.nix"))
+        .with_context(|| format!("No readable flake.nix in {}", dir.display()))?;
+    let nixos_hosts = parse_flake_configs(&content);
+    let home_configs = parse_flake_outputs(&content, "homeConfigurations");
+
+    let target = if overrides.home {
+        let name = selector.or_else(|| pick_home(&home_configs)).context(
+            "This flake declares no homeConfigurations for the current user. Pass --host <name>.",
+        )?;
+        Target::home(&name)
+    } else {
+        Target::nixos(&selector.unwrap_or_else(|| pick_host(&nixos_hosts)))
+    };
+
     Ok(FlakeContext {
         is_git: is_git_repo(&dir),
         needs_sudo: check_needs_sudo(&dir),
-        flake_target: resolve_target_for_dir(&dir),
+        flake_ref: dir.display().to_string(),
         flake_dir: dir,
+        is_remote: false,
+        nixos_hosts,
+        home_configs,
+        target,
     })
 }
 
@@ -420,7 +581,7 @@ pub fn find_program(name: &str) -> Result<PathBuf> {
     }
     anyhow::bail!(
         "'{name}' was not found in PATH. Add it to your NixOS or Home Manager packages \
-         (e.g. environment.systemPackages = [ pkgs.lazygit ]), or set general.git_client."
+         (e.g. environment.systemPackages = [ pkgs.{name} ])."
     )
 }
 
@@ -435,12 +596,7 @@ impl TerminalSuspender {
             return Ok(Self { active: false });
         }
         disable_raw_mode().context("Failed to disable terminal raw mode")?;
-        if let Err(error) = execute!(
-            stdout(),
-            LeaveAlternateScreen,
-            Show,
-            crossterm::event::DisableMouseCapture
-        ) {
+        if let Err(error) = execute!(stdout(), LeaveAlternateScreen, Show) {
             enable_raw_mode().context("Failed to restore raw mode after suspension failed")?;
             return Err(error.into());
         }
@@ -449,13 +605,8 @@ impl TerminalSuspender {
 
     pub fn resume(&mut self) -> Result<()> {
         if self.active {
-            execute!(
-                stdout(),
-                EnterAlternateScreen,
-                Hide,
-                crossterm::event::EnableMouseCapture
-            )
-            .context("Failed to restore alternate screen")?;
+            execute!(stdout(), EnterAlternateScreen, Hide)
+                .context("Failed to restore alternate screen")?;
             enable_raw_mode().context("Failed to restore raw mode")?;
             flush_stdin_events()?;
             self.active = false;
@@ -480,106 +631,40 @@ pub fn flush_stdin_events() -> Result<()> {
     Ok(())
 }
 
-/// Prints a styled action header in terminal mode before command execution, using the configured palette.
-pub fn print_action_header_cli(title: &str, command_desc: &str) {
-    let config = crate::config::load_config();
-    let theme = crate::theme::Theme::from_config(&config);
-    print_action_header_cli_with_theme(title, command_desc, &theme);
-}
-
-/// Prints a styled action header in terminal mode before command execution with a specific Theme.
-pub fn print_action_header_cli_with_theme(
-    title: &str,
-    command_desc: &str,
-    theme: &crate::theme::Theme,
-) {
-    println!(); // Preserve previous command output within a suspended batch.
-
-    let term_width = crossterm::terminal::size()
-        .map(|(w, _)| usize::from(w))
-        .unwrap_or(80);
-
-    let title_w = unicode_width::UnicodeWidthStr::width(title);
-    let desc_w = unicode_width::UnicodeWidthStr::width(command_desc);
-    let content_len = title_w.max(desc_w).max(58);
-    let inner_width = content_len.min(term_width.saturating_sub(4)).max(40);
-
-    let border_line = "─".repeat(inner_width.saturating_add(2));
-
-    let format_line = |text: &str| -> String {
-        let text_w = unicode_width::UnicodeWidthStr::width(text);
-        if text_w > inner_width {
-            let mut acc: usize = 0;
-            let mut truncated = String::new();
-            let target = inner_width.saturating_sub(3);
-            for ch in text.chars() {
-                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if acc.saturating_add(cw) > target {
-                    break;
-                }
-                truncated.push(ch);
-                acc = acc.saturating_add(cw);
-            }
-            truncated.push_str("...");
-            let remaining = inner_width.saturating_sub(acc.saturating_add(3));
-            format!("{truncated}{}", " ".repeat(remaining))
-        } else {
-            let padding = inner_width.saturating_sub(text_w);
-            format!("{text}{}", " ".repeat(padding))
-        }
-    };
-
-    let border_fg = crate::theme::to_ansi_fg(theme.border);
-    let title_fg = crate::theme::to_ansi_fg(theme.header_title);
-    let desc_fg = crate::theme::to_ansi_fg(theme.muted_text);
-
-    println!("{border_fg}╭{border_line}╮\x1b[0m");
-    println!(
-        "{border_fg}│\x1b[0m \x1b[1m{title_fg}{}\x1b[0m {border_fg}│\x1b[0m",
-        format_line(title)
-    );
-    println!(
-        "{border_fg}│\x1b[0m {desc_fg}{}\x1b[0m {border_fg}│\x1b[0m",
-        format_line(command_desc)
-    );
-    println!("{border_fg}╰{border_line}╯\x1b[0m\n");
-}
-
-/// Runs a command visibly on the terminal by temporarily suspending TUI raw mode and alternate screen.
-/// Always prints the action header before running.
+/// Runs a command on the real terminal, printing what is being run first.
 pub fn run_visible(title: &str, command_desc: &str, cmd: &mut Command) -> Result<ExitStatus> {
-    let mut suspender = TerminalSuspender::suspend()?;
-
-    print_action_header_cli(title, command_desc);
-
+    let _suspender = TerminalSuspender::suspend()?;
+    crate::term::header(title, command_desc);
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    cmd.status()
+        .with_context(|| format!("Failed to start {command_desc}"))
+}
 
-    let status = cmd
-        .status()
-        .context("Failed to wait for command execution")?;
-
-    if !status.success() {
-        eprintln!("\n\x1b[33mPress Enter to return to Flaker...\x1b[0m");
-        let mut buf = String::new();
-        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            std::io::stdin().read_line(&mut buf)?;
-        }
+/// Run a visible command and turn a non-zero exit status into an error.
+pub fn run_checked(title: &str, command_desc: &str, cmd: &mut Command) -> Result<()> {
+    let status = run_visible(title, command_desc, cmd)?;
+    if status.success() {
+        Ok(())
+    } else {
+        anyhow::bail!("{command_desc} exited with {status}")
     }
-
-    suspender.resume()?;
-    Ok(status)
 }
 
 /// Runs a command silently without suspending the TUI or printing headers.
-/// Suitable for non-interactive read-only operations where sudo credentials are already cached.
+/// Suitable for non-interactive read-only operations.
 pub fn run_silent(cmd: &mut Command) -> Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .context("Failed to execute command")
+}
+
+/// `sudo ` when the command will be elevated, for human-readable command lines.
+pub const fn sudo_prefix(needs_sudo: bool) -> &'static str {
+    if needs_sudo { "sudo " } else { "" }
 }
 
 #[cfg(test)]
@@ -639,6 +724,47 @@ mod tests {
     }
 
     #[test]
+    fn home_configurations_are_discovered() {
+        let flake = r#"{ outputs = _: {
+            nixosConfigurations.box = x;
+            homeConfigurations."me@box" = y;
+        }; }"#;
+        assert_eq!(parse_flake_outputs(flake, "homeConfigurations"), ["me@box"]);
+    }
+
+    #[test]
+    fn fallback_parser_handles_home_names_in_broken_files() {
+        let flake = "homeConfigurations = {\n  \"me@box\" = y;\n";
+        assert_eq!(
+            fallback_parse_flake_configs(flake, "homeConfigurations"),
+            ["me@box"]
+        );
+    }
+
+    #[test]
+    fn installable_quotes_names_that_are_not_identifiers() {
+        let ctx = FlakeContext {
+            flake_dir: PathBuf::from("/etc/nixos"),
+            flake_ref: "/etc/nixos".to_string(),
+            is_remote: false,
+            nixos_hosts: vec!["box".to_string()],
+            home_configs: vec!["me@box".to_string()],
+            target: Target::nixos("box"),
+            is_git: true,
+            needs_sudo: false,
+        };
+        assert_eq!(
+            ctx.installable(&Target::nixos("box"), None),
+            "/etc/nixos#nixosConfigurations.box.config.system.build.toplevel"
+        );
+        assert_eq!(
+            ctx.installable(&Target::home("me@box"), Some("abc")),
+            "git+file:///etc/nixos?rev=abc#homeConfigurations.\"me@box\".activationPackage"
+        );
+        assert_eq!(ctx.targets().len(), 2);
+    }
+
+    #[test]
     fn sudo_git_command_carries_user_identity_and_scoped_trust() {
         let repo = crate::test_support::TempDir::new();
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -679,5 +805,42 @@ mod tests {
         let plain = dir.join("not-executable");
         std::fs::write(&plain, "").unwrap();
         assert!(find_program(plain.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn braces_in_nix_strings_must_not_end_configuration_block() {
+        let configs = parse_flake_configs(
+            r#"{
+  nixosConfigurations = {
+    first = build { message = "}"; };
+    second = build {};
+  };
+}"#,
+        );
+        assert_eq!(configs, vec!["first", "second"]);
+    }
+
+    #[test]
+    fn tilde_target_must_be_expanded_before_command_execution() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        if let Ok(canonical) = home.canonicalize() {
+            assert_eq!(absolute_flake_dir("~").unwrap(), canonical);
+        }
+        assert_eq!(expand_tilde("~/x"), home.join("x"));
+    }
+
+    #[test]
+    fn remote_flake_is_not_modifiable() {
+        let overrides = Overrides {
+            flake: Some("github:me/cfg#box".to_string()),
+            ..Overrides::default()
+        };
+        let context = detect_flake_context_with(&Config::default(), &overrides).unwrap();
+        assert!(context.is_remote && !context.can_modify());
+        assert_eq!(context.flake_target(), "github:me/cfg#box");
+        assert_eq!(
+            context.installable(&context.target, Some("abc")),
+            "github:me/cfg#nixosConfigurations.box.config.system.build.toplevel"
+        );
     }
 }

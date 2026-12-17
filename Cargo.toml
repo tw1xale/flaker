@@ -1,10 +1,10 @@
 [package]
 name = "flaker"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Interactive TUI manager for NixOS Flakes"
+description = "NixOS flake manager: build, review, switch, update, clean — with optional Git commits"
 repository = "https://github.com/tw1xale/flaker"
 readme = "README.md"
 keywords = ["nixos", "nix", "flake", "tui", "ratatui"]
@@ -20,7 +20,6 @@ crossterm = "0.28"
 anyhow = "1"
 tui-input = "0.10"
 whoami = "1"
-catppuccin = "2.8.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"

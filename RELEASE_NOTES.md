@@ -1,3 +1,25 @@
+# ❄️ Flaker v0.3.0
+
+Flaker becomes a single place to run a NixOS flake, with Git as an option instead of a requirement.
+
+### New
+- **Command line:** `switch`, `boot`, `test`, `build`, `update`, `diff`, `gens`, `rollback`, `clean`, `search`, `hosts`, `git`, `edit`, with `--flake`, `--host` and `--home`.
+- **One build, then review:** a single `nix build`, a package diff before activation, and activation of the same closure via `nixos-rebuild --store-path`. `nom` is used when installed.
+- **boot and test** activation modes, plus **Home Manager** (`homeConfigurations`) switching.
+- **Lock diffs:** changed inputs with revisions, dates and compare links; suggested commit messages built from them.
+- **Generation ↔ commit history** in `~/.local/state/flaker/history.jsonl`; roll back to a generation or rebuild the commit behind it. Any commit can be built without checking it out.
+- **Cleanup:** keep N / keep-since, stale `result`/`.direnv` GC roots, boot entry refresh, optional store optimisation.
+- **Package search** in the locked nixpkgs.
+
+### Changed
+- **Git is optional:** nothing is committed without asking unless `git.commit = "always"`. Fetches before updates, offers `git pull --ff-only` when the branch is behind, and offers `git add -N` for new files Nix would otherwise ignore.
+- **New interface:** sections, items and details in three columns, with an action bar. It uses only terminal colors and respects `NO_COLOR`.
+
+### Removed
+- Color palettes, the `[theme]` and `[palettes]` sections, commit templates, quick digit menus. Old configuration files still load.
+
+---
+
 # ❄️ Flaker v0.2.0
 
 **Flaker v0.2.0** brings major enhancements, including custom configuration files, rich color palettes, instant digit navigation, flexible keybindings, custom commit message templates, and extensive error-handling improvements!

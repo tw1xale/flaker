@@ -1,4 +1,29 @@
-/// RAII guard ensuring terminal raw mode and alternate screen are cleanly restored upon exit or panic.
+mod actions;
+mod app;
+mod cli;
+mod config;
+mod flow;
+mod state;
+mod term;
+#[cfg(test)]
+mod test_support;
+mod timefmt;
+mod ui;
+
+use anyhow::Result;
+use crossterm::{
+    cursor::{Hide, Show},
+    event::{self, Event},
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use ratatui::{Terminal, backend::CrosstermBackend};
+use std::io::{self, stdout};
+
+use crate::app::App;
+use crate::cli::Command;
+
+/// RAII guard restoring raw mode and the alternate screen on exit or panic.
 struct TerminalGuard {
     active: bool,
 }
@@ -6,29 +31,17 @@ struct TerminalGuard {
 impl TerminalGuard {
     fn new() -> Result<Self> {
         enable_raw_mode()?;
-        let mut out = stdout();
-        if let Err(err) = execute!(out, EnterAlternateScreen, Hide, EnableMouseCapture) {
-            restore_terminal().context("Terminal setup failed and cleanup also failed")?;
-            return Err(err.into());
+        if let Err(error) = execute!(stdout(), EnterAlternateScreen, Hide) {
+            let _ = disable_raw_mode();
+            return Err(error.into());
         }
         Ok(Self { active: true })
     }
-}
 
-fn restore_terminal() -> Result<()> {
-    // Attempt both cleanup operations even if one fails.
-    let screen = execute!(stdout(), LeaveAlternateScreen, Show, DisableMouseCapture);
-    let raw = disable_raw_mode();
-    screen.context("Failed to restore the terminal screen")?;
-    raw.context("Failed to restore cooked input")?;
-    Ok(())
-}
-
-impl TerminalGuard {
     fn restore(&mut self) -> Result<()> {
         if self.active {
-            restore_terminal()?;
             self.active = false;
+            restore_terminal()?;
         }
         Ok(())
     }
@@ -36,85 +49,71 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        // Destructors cannot return errors; the normal exit restores explicitly.
         if let Err(error) = self.restore() {
             eprintln!("Terminal cleanup failed: {error:#}");
         }
     }
 }
 
-mod actions;
-mod app;
-mod config;
-#[cfg(test)]
-mod test_support;
-mod theme;
-mod ui;
-
-use crate::actions::{git, nix};
-use crate::app::{App, ExternalTask, ResultState, Screen, SubMenuKind};
-use anyhow::{Context, Result};
-use crossterm::{
-    cursor::{Hide, Show},
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
-use ratatui::{Terminal, backend::CrosstermBackend};
-use std::io::{self, stdout};
-
-#[derive(Debug, PartialEq, Eq)]
-enum CliAction {
-    Run,
-    Help,
-    Version,
+fn restore_terminal() -> Result<()> {
+    let raw = disable_raw_mode();
+    let screen = execute!(stdout(), LeaveAlternateScreen, Show);
+    raw?;
+    screen?;
+    Ok(())
 }
 
-fn cli_action(args: &[String]) -> Result<CliAction> {
-    match args {
-        [] => Ok(CliAction::Run),
-        [flag] if flag == "-h" || flag == "--help" => Ok(CliAction::Help),
-        [flag] if flag == "-V" || flag == "--version" => Ok(CliAction::Version),
-        _ => anyhow::bail!(
-            "Unsupported arguments: {}. Use --help for usage.",
-            args.join(" ")
-        ),
+/// Exit quietly when output is piped into e.g. `head`, like other Unix tools.
+fn default_sigpipe() {
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    // SAFETY: signal(2) with SIG_DFL installs no Rust code as a handler; it only
+    // restores the default disposition that Rust's runtime replaced with SIG_IGN.
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    // SAFETY: see above; called once at startup before any threads exist.
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
     }
 }
 
-fn main() -> Result<()> {
+fn main() {
+    default_sigpipe();
+    if let Err(error) = run() {
+        term::error(&format!("{error:#}"));
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     // Validate every argument before loading config or touching terminal state.
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|arg| {
-            arg.into_string().map_err(|_| {
-                anyhow::anyhow!("Arguments must be valid UTF-8. Use --help for usage.")
-            })
+            arg.into_string()
+                .map_err(|_| anyhow::anyhow!("Arguments must be valid UTF-8"))
         })
         .collect::<Result<_>>()?;
-    match cli_action(&args)? {
-        CliAction::Help => {
-            println!(
-                "flaker {}\nInteractive TUI manager for NixOS Flakes\n",
-                env!("CARGO_PKG_VERSION")
-            );
-            println!("USAGE:\n    flaker [OPTIONS]\n");
-            println!(
-                "OPTIONS:\n    -h, --help       Print help information\n    -V, --version    Print version information\n"
-            );
-            println!(
-                "Set FLAKER_DIR to select a local flake directory, or FLAKER_TARGET for a flake target."
-            );
+    let cli = cli::parse(args)?;
+    match cli.command {
+        Command::Help => {
+            println!("flaker {}", env!("CARGO_PKG_VERSION"));
+            print!("{}", cli::HELP);
             return Ok(());
         }
-        CliAction::Version => {
+        Command::Version => {
             println!("flaker {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        CliAction::Run => {}
+        Command::Tui => {}
+        _ => return cli::run(cli, &config::load_config()),
     }
 
-    // Ensure terminal is restored on panic
+    let config = config::load_config();
+    let ctx = actions::detect_flake_context_with(&config, &cli.overrides)?;
+    let mut app = App::new(config, ctx);
+
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if let Err(error) = restore_terminal() {
@@ -123,782 +122,153 @@ fn main() -> Result<()> {
         default_hook(info);
     }));
 
-    // Initialize application state before entering raw mode so startup warnings are visible
-    let mut app = App::new()?;
-
-    // Setup terminal with RAII cleanup guard
     let mut guard = TerminalGuard::new()?;
-    let backend = CrosstermBackend::new(stdout());
-    let mut terminal = Terminal::new(backend)?;
-
-    let res = run_app(&mut terminal, &mut app);
-
-    // Restore terminal before reporting any application error to stderr
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let result = event_loop(&mut terminal, &mut app);
     let cleanup = guard.restore();
-    res?;
+    result?;
     cleanup
 }
 
-fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
-    loop {
-        if app.should_quit {
-            return Ok(());
-        }
-
-        // Check if there is an external task to execute in terminal mode
-        if !matches!(app.pending_external_task, ExternalTask::None) {
-            let task = std::mem::replace(&mut app.pending_external_task, ExternalTask::None);
-            let return_screen = task.return_screen();
-            let mut suspender = actions::TerminalSuspender::suspend()?;
-            if let Err(error) = execute_external_task(app, task) {
-                app.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "ACTION FAILED".to_string(),
-                    message: format!("{error:#}"),
-                    return_screen: Box::new(return_screen),
-                });
-            }
-            suspender.resume()?;
+fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
+    while !app.should_quit {
+        if let Some(job) = app.pending.take() {
+            let result = {
+                // One suspension for the whole job, so its steps share the terminal.
+                let mut suspender = actions::TerminalSuspender::suspend()?;
+                let result = app.run_job(&job);
+                if let Err(error) = &result {
+                    term::error(&format!("{error:#}"));
+                    term::wait_enter()?;
+                }
+                suspender.resume()?;
+                result
+            };
             terminal.clear()?;
+            app.finish(job, result);
             continue;
         }
-
-        terminal.draw(|frame| {
-            app.render(frame);
-        })?;
-
-        // There are no animations or background jobs: redraw only after an event.
-        match event::read()? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => {
-                app.handle_key(key);
-            }
-            Event::Mouse(mouse) => {
-                app.handle_mouse(mouse);
-            }
-            _ => {}
+        terminal.draw(|frame| ui::draw(frame, app))?;
+        if let Event::Key(key) = event::read()? {
+            app.handle_key(key);
         }
     }
-}
-
-fn execute_external_task(app: &mut App, task: ExternalTask) -> Result<()> {
-    let flake_target = app.flake_target.clone();
-    let flake_dir = app.flake_dir.clone();
-    let is_git = app.is_git;
-    let needs_sudo = app.needs_sudo;
-
-    if actions::is_remote_target(&flake_target)
-        && !matches!(
-            task,
-            ExternalTask::None
-                | ExternalTask::RebuildSwitchOnly
-                | ExternalTask::TestBuild
-                | ExternalTask::CleanStore
-        )
-    {
-        anyhow::bail!(
-            "This action changes a local flake. Select a checkout with FLAKER_DIR; the remote target was not modified."
-        );
-    }
-
-    if is_git
-        && matches!(
-            task,
-            ExternalTask::UpdateFlakeOnly
-                | ExternalTask::UpdateFlakeAndPush(_)
-                | ExternalTask::FullCycleSwitchOnly
-                | ExternalTask::FullCycleCommitAndSwitch(_)
-                | ExternalTask::SelectiveUpdateFlakeOnly(_)
-                | ExternalTask::SelectiveFullCycleSwitchOnly(_)
-                | ExternalTask::SelectiveFullCycleCommitAndSwitch(_, _)
-        )
-    {
-        git::ensure_path_clean(&flake_dir, "flake.lock")?;
-    }
-
-    /// Try to push; returns an optional warning suffix for the result message.
-    fn try_push(dir: &std::path::Path, needs_sudo: bool) -> String {
-        match git::git_push(dir, needs_sudo) {
-            Ok(_) => String::new(),
-            Err(err) => format!("\n⚠ Git push failed: {err}"),
-        }
-    }
-
-    /// Build the staged configuration before anything is committed, so a broken
-    /// configuration never enters history. Returns false after showing the failure.
-    fn build_before_commit(
-        app: &mut App,
-        flake_target: &str,
-        flake_dir: &std::path::Path,
-        needs_sudo: bool,
-        return_screen: SubMenuKind,
-    ) -> bool {
-        match nix::nixos_rebuild_build(flake_target, flake_dir, needs_sudo) {
-            Ok(()) => true,
-            Err(err) => {
-                app.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "BUILD FAILED — NOTHING COMMITTED".to_string(),
-                    message: format!(
-                        "{err:#}\nYour changes remain in the working tree; no commit was created."
-                    ),
-                    return_screen: Box::new(Screen::SubMenu(return_screen)),
-                });
-                false
-            }
-        }
-    }
-
-    fn show_post_activation_closure_diff(
-        app: &mut App,
-        before_system: std::result::Result<&std::path::Path, &std::io::Error>,
-        title_suffix: &str,
-        return_screen: SubMenuKind,
-        success_title: &str,
-        success_message: &str,
-    ) {
-        let diff_result = (|| -> Result<nix::SystemClosureDiff> {
-            let before = before_system
-                .map_err(|error| anyhow::anyhow!("Previous system profile: {error}"))?;
-            let after = std::fs::canonicalize("/run/current-system")
-                .context("Cannot resolve the active system profile")?;
-            nix::get_closure_diff_between(before, &after)
-        })();
-
-        match diff_result {
-            Ok(diff) => {
-                let filtered_indices = (0..diff.items.len()).collect();
-                app.screen = Screen::ClosureDiff(crate::app::ClosureDiffState {
-                    items: diff.items,
-                    filtered_indices,
-                    search_input: tui_input::Input::default(),
-                    scroll_offset: 0,
-                    is_identical_closure: diff.is_identical_closure,
-                    on_confirm_task: None,
-                    return_screen: Box::new(Screen::SubMenu(return_screen)),
-                    title_suffix: title_suffix.to_string(),
-                });
-            }
-            Err(error) => {
-                app.screen = Screen::Result(ResultState {
-                    is_success: true,
-                    title: success_title.to_string(),
-                    message: format!(
-                        "{success_message}\nClosure comparison unavailable: {error:#}"
-                    ),
-                    return_screen: Box::new(Screen::SubMenu(return_screen)),
-                });
-            }
-        }
-    }
-
-    match task {
-        ExternalTask::None => {}
-
-        // --- System Rebuild and Activation Actions ---
-        ExternalTask::RebuildSwitchOnly => {
-            let before_system = std::fs::canonicalize("/run/current-system");
-            match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
-                Ok(()) => {
-                    app.generation = nix::get_system_generation();
-                    show_post_activation_closure_diff(
-                        app,
-                        before_system.as_deref(),
-                        "Rebuild & Switch",
-                        SubMenuKind::Updates,
-                        "SYSTEM REBUILT SUCCESSFULLY",
-                        "System successfully rebuilt and activated",
-                    );
-                }
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "REBUILD FAILED".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                    });
-                }
-            }
-        }
-
-        ExternalTask::RebuildCommitAndSwitch(msg) => {
-            if is_git {
-                // Nix only sees tracked files, so new files are staged before the build.
-                git::git_add(&flake_dir, needs_sudo, ".")?;
-                if !build_before_commit(
-                    app,
-                    &flake_target,
-                    &flake_dir,
-                    needs_sudo,
-                    SubMenuKind::Updates,
-                ) {
-                    return Ok(());
-                }
-            }
-            let has_staged = if is_git {
-                git::commit_changes(&flake_dir, needs_sudo, &msg, ".")?
-            } else {
-                false
-            };
-
-            let before_system = std::fs::canonicalize("/run/current-system");
-            match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
-                Ok(()) => {
-                    let push_warn = if is_git && has_staged {
-                        try_push(&flake_dir, needs_sudo)
-                    } else {
-                        String::new()
-                    };
-
-                    app.generation = nix::get_system_generation();
-                    let action_desc = if is_git && has_staged {
-                        format!("System successfully rebuilt, committed, and activated{push_warn}")
-                    } else {
-                        "System successfully rebuilt and activated (working tree had no changes to commit)".to_string()
-                    };
-
-                    if !push_warn.is_empty() {
-                        app.screen = Screen::Result(ResultState {
-                            is_success: true,
-                            title: "SYSTEM REBUILT SUCCESSFULLY".to_string(),
-                            message: action_desc,
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                        });
-                    } else {
-                        show_post_activation_closure_diff(
-                            app,
-                            before_system.as_deref(),
-                            "Rebuild & Commit",
-                            SubMenuKind::Updates,
-                            "SYSTEM REBUILT SUCCESSFULLY",
-                            &action_desc,
-                        );
-                    }
-                }
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "REBUILD FAILED".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                    });
-                }
-            }
-        }
-
-        ExternalTask::FullCycleSwitchOnly => match nix::nix_flake_update(&flake_dir, needs_sudo) {
-            Err(err) => {
-                app.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "FLAKE UPDATE FAILED".to_string(),
-                    message: err.to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                });
-            }
-            Ok(()) => {
-                let before_system = std::fs::canonicalize("/run/current-system");
-                match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
-                    Ok(()) => {
-                        app.generation = nix::get_system_generation();
-                        show_post_activation_closure_diff(
-                            app,
-                            before_system.as_deref(),
-                            "Full Cycle Update",
-                            SubMenuKind::Updates,
-                            "FULL UPDATE CYCLE COMPLETED",
-                            "System successfully updated to latest package versions and activated",
-                        );
-                    }
-                    Err(err) => {
-                        app.screen = Screen::Result(ResultState {
-                            is_success: false,
-                            title: "ACTIVATION FAILED".to_string(),
-                            message: err.to_string(),
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                        });
-                    }
-                }
-            }
-        },
-
-        ExternalTask::FullCycleCommitAndSwitch(msg) => {
-            match nix::nix_flake_update(&flake_dir, needs_sudo) {
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "FLAKE UPDATE FAILED".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                    });
-                }
-                Ok(()) => {
-                    if is_git
-                        && !build_before_commit(
-                            app,
-                            &flake_target,
-                            &flake_dir,
-                            needs_sudo,
-                            SubMenuKind::Updates,
-                        )
-                    {
-                        return Ok(());
-                    }
-                    // Only the lockfile belongs to an update commit; other edits stay untouched.
-                    let has_staged = if is_git {
-                        git::commit_changes(&flake_dir, needs_sudo, &msg, "flake.lock")?
-                    } else {
-                        false
-                    };
-
-                    let before_system = std::fs::canonicalize("/run/current-system");
-                    match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
-                        Ok(()) => {
-                            let push_warn = if is_git && has_staged {
-                                try_push(&flake_dir, needs_sudo)
-                            } else {
-                                String::new()
-                            };
-
-                            app.generation = nix::get_system_generation();
-                            let action_desc = if is_git && has_staged {
-                                format!(
-                                    "System successfully updated to latest package versions, committed, and activated{push_warn}"
-                                )
-                            } else {
-                                "System successfully updated to latest package versions and activated (flake.lock was already up to date)".to_string()
-                            };
-
-                            if !push_warn.is_empty() {
-                                app.screen = Screen::Result(ResultState {
-                                    is_success: true,
-                                    title: "FULL UPDATE CYCLE COMPLETED".to_string(),
-                                    message: action_desc,
-                                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                                });
-                            } else {
-                                show_post_activation_closure_diff(
-                                    app,
-                                    before_system.as_deref(),
-                                    "Full Cycle Update",
-                                    SubMenuKind::Updates,
-                                    "FULL UPDATE CYCLE COMPLETED",
-                                    &action_desc,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            app.screen = Screen::Result(ResultState {
-                                is_success: false,
-                                title: "ACTIVATION FAILED".to_string(),
-                                message: err.to_string(),
-                                return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        ExternalTask::SelectiveFullCycleSwitchOnly(inputs) => {
-            match nix::nix_flake_update_inputs(&flake_dir, needs_sudo, &inputs) {
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "SELECTIVE FLAKE UPDATE FAILED".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::SelectiveUpdate)),
-                    });
-                }
-                Ok(()) => {
-                    let before_system = std::fs::canonicalize("/run/current-system");
-                    match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
-                        Ok(()) => {
-                            app.generation = nix::get_system_generation();
-                            show_post_activation_closure_diff(
-                                app,
-                                before_system.as_deref(),
-                                "Selective Update",
-                                SubMenuKind::SelectiveUpdate,
-                                "SELECTIVE FULL CYCLE COMPLETED",
-                                &format!(
-                                    "Selected input(s) ({}) updated, system activated",
-                                    inputs.join(", ")
-                                ),
-                            );
-                        }
-                        Err(err) => {
-                            app.screen = Screen::Result(ResultState {
-                                is_success: false,
-                                title: "ACTIVATION FAILED".to_string(),
-                                message: err.to_string(),
-                                return_screen: Box::new(Screen::SubMenu(
-                                    SubMenuKind::SelectiveUpdate,
-                                )),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        ExternalTask::SelectiveFullCycleCommitAndSwitch(inputs, msg) => {
-            match nix::nix_flake_update_inputs(&flake_dir, needs_sudo, &inputs) {
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "SELECTIVE FLAKE UPDATE FAILED".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::SelectiveUpdate)),
-                    });
-                }
-                Ok(()) => {
-                    if is_git
-                        && !build_before_commit(
-                            app,
-                            &flake_target,
-                            &flake_dir,
-                            needs_sudo,
-                            SubMenuKind::SelectiveUpdate,
-                        )
-                    {
-                        return Ok(());
-                    }
-                    let committed =
-                        is_git && git::commit_changes(&flake_dir, needs_sudo, &msg, "flake.lock")?;
-
-                    let before_system = std::fs::canonicalize("/run/current-system");
-                    match nix::nixos_rebuild_switch(&flake_target, &flake_dir) {
-                        Ok(()) => {
-                            let push_warn = if is_git && committed {
-                                try_push(&flake_dir, needs_sudo)
-                            } else {
-                                String::new()
-                            };
-
-                            app.generation = nix::get_system_generation();
-                            let action_desc = format!(
-                                "Selected input(s) ({}) updated, system activated{push_warn}",
-                                inputs.join(", ")
-                            );
-
-                            if !push_warn.is_empty() {
-                                app.screen = Screen::Result(ResultState {
-                                    is_success: true,
-                                    title: "SELECTIVE FULL CYCLE COMPLETED".to_string(),
-                                    message: action_desc,
-                                    return_screen: Box::new(Screen::SubMenu(
-                                        SubMenuKind::SelectiveUpdate,
-                                    )),
-                                });
-                            } else {
-                                show_post_activation_closure_diff(
-                                    app,
-                                    before_system.as_deref(),
-                                    "Selective Update",
-                                    SubMenuKind::SelectiveUpdate,
-                                    "SELECTIVE FULL CYCLE COMPLETED",
-                                    &action_desc,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            app.screen = Screen::Result(ResultState {
-                                is_success: false,
-                                title: "ACTIVATION FAILED".to_string(),
-                                message: err.to_string(),
-                                return_screen: Box::new(Screen::SubMenu(
-                                    SubMenuKind::SelectiveUpdate,
-                                )),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // --- Direct Non-Switching Actions ---
-        ExternalTask::UpdateFlakeOnly => match nix::nix_flake_update(&flake_dir, needs_sudo) {
-            Err(err) => {
-                app.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "FLAKE UPDATE FAILED".to_string(),
-                    message: err.to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                });
-            }
-            Ok(()) => {
-                app.screen = Screen::Result(ResultState {
-                    is_success: true,
-                    title: "FLAKE LOCKFILE UPDATED".to_string(),
-                    message: "flake.lock has been successfully updated".to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                });
-            }
-        },
-
-        ExternalTask::UpdateFlakeAndPush(msg) => {
-            match nix::nix_flake_update(&flake_dir, needs_sudo) {
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "FLAKE UPDATE FAILED".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                    });
-                }
-                Ok(()) => {
-                    let committed =
-                        is_git && git::commit_changes(&flake_dir, needs_sudo, &msg, "flake.lock")?;
-                    if is_git && !committed {
-                        app.screen = Screen::Result(ResultState {
-                            is_success: true,
-                            title: "FLAKE LOCKFILE UP TO DATE".to_string(),
-                            message: "No lockfile changes to commit or push.".to_string(),
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                        });
-                    } else {
-                        let push_warn = if is_git {
-                            try_push(&flake_dir, needs_sudo)
-                        } else {
-                            String::new()
-                        };
-
-                        app.screen = Screen::Result(ResultState {
-                            is_success: true,
-                            title: "FLAKE LOCKFILE UPDATED".to_string(),
-                            message: format!("flake.lock updated and committed{push_warn}"),
-                            return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                        });
-                    }
-                }
-            }
-        }
-
-        ExternalTask::SelectiveUpdateFlakeOnly(inputs) => {
-            match nix::nix_flake_update_inputs(&flake_dir, needs_sudo, &inputs) {
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "SELECTIVE FLAKE UPDATE FAILED".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::SelectiveUpdate)),
-                    });
-                }
-                Ok(()) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: true,
-                        title: "FLAKE LOCKFILE UPDATED".to_string(),
-                        message: format!(
-                            "Selected input(s) ({}) have been successfully updated in flake.lock",
-                            inputs.join(", ")
-                        ),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::SelectiveUpdate)),
-                    });
-                }
-            }
-        }
-
-        ExternalTask::TestBuild => {
-            match nix::nixos_rebuild_build(&flake_target, &flake_dir, needs_sudo) {
-                Err(err) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: false,
-                        title: "TEST BUILD FAILED".to_string(),
-                        message: err.to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                    });
-                }
-                Ok(()) => {
-                    app.screen = Screen::Result(ResultState {
-                        is_success: true,
-                        title: "TEST BUILD SUCCESSFUL".to_string(),
-                        message: "The NixOS configuration built without errors".to_string(),
-                        return_screen: Box::new(Screen::SubMenu(SubMenuKind::Updates)),
-                    });
-                }
-            }
-        }
-
-        ExternalTask::CleanStore => match nix::cleanup_nix_store(app.config.general.gc_retention())
-        {
-            Err(err) => {
-                app.screen = Screen::Result(ResultState {
-                    is_success: false,
-                    title: "CLEANUP FAILED".to_string(),
-                    message: err.to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::Maintenance)),
-                });
-            }
-            Ok(()) => {
-                app.screen = Screen::Result(ResultState {
-                    is_success: true,
-                    title: "NIX STORE CLEANED & OPTIMIZED".to_string(),
-                    message: "Nix Store successfully cleaned and optimized".to_string(),
-                    return_screen: Box::new(Screen::SubMenu(SubMenuKind::Maintenance)),
-                });
-            }
-        },
-
-        ExternalTask::OpenGitClient => {
-            if !is_git {
-                anyhow::bail!("No Git repository found in {}", flake_dir.display());
-            }
-            git::open_client(
-                &flake_dir,
-                needs_sudo,
-                &app.config.general.git_client_command(),
-            )?;
-            app.screen = Screen::TopMenu;
-        }
-    }
-
-    app.refresh_metadata();
-
     Ok(())
 }
 
 #[cfg(test)]
-mod codex_audit {
-    use super::*;
+mod tests {
+    use crate::actions::{FlakeContext, Target};
+    use crate::app::{App, Modal, Section};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
 
-    fn fixture(_name: &str) -> crate::test_support::TempDir {
-        crate::test_support::TempDir::new()
-    }
-
-    #[test]
-    fn git_status_failure_must_not_mean_clean_tree() {
-        let dir = fixture("invalid-git-status");
-        std::fs::write(dir.join(".git"), "gitdir: missing-git-dir\n").unwrap();
-        let result = git::has_uncommitted_changes(&dir);
-        assert!(result.is_err(), "expected Git error, received {result:?}");
-    }
-
-    #[test]
-    fn git_diff_failure_must_not_mean_staged_changes() {
-        let dir = fixture("invalid-git-diff");
-        std::fs::write(dir.join(".git"), "gitdir: missing-git-dir\n").unwrap();
-        let result = git::has_staged_changes(&dir);
-        assert!(result.is_err(), "expected Git error, received {result:?}");
-    }
-
-    #[test]
-    fn failed_closure_comparison_must_propagate() {
-        let temp_dir = crate::test_support::TempDir::new();
-        let before = temp_dir.join("non-store-before");
-        let after = temp_dir.join("non-store-after");
-        let _ = std::fs::create_dir_all(&before);
-        let _ = std::fs::create_dir_all(&after);
-        assert!(nix::diff_closures(&before, &after).is_err());
-        let result = nix::get_closure_diff_between(&before, &after);
-        assert!(
-            result.is_err(),
-            "expected comparison error, received {result:?}"
-        );
-    }
-
-    #[test]
-    fn lockfile_root_identifier_must_be_respected() {
-        let dir = fixture("renamed-lock-root");
+    fn app() -> App {
+        let dir = crate::test_support::TempDir::new();
         std::fs::write(
             dir.join("flake.lock"),
-            r#"{"version":7,"root":"project","nodes":{"project":{"inputs":{"nixpkgs":"nixpkgs"}},"nixpkgs":{"locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abcdef"}}}}"#,
+            r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{"nixpkgs":"n"}},"n":{"locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abcdef0123","lastModified":1796840808}}}}"#,
         )
         .unwrap();
-        let result = nix::get_flake_inputs(&dir);
-        assert!(
-            result.is_ok(),
-            "valid renamed root was rejected: {result:?}"
-        );
-        assert_eq!(result.unwrap().first().unwrap().name, "nixpkgs");
+        let ctx = FlakeContext {
+            flake_dir: dir.to_path_buf(),
+            flake_ref: dir.display().to_string(),
+            is_remote: false,
+            nixos_hosts: vec!["box".to_string()],
+            home_configs: vec!["me@box".to_string()],
+            target: Target::nixos("box"),
+            is_git: false,
+            needs_sudo: false,
+        };
+        let app = App::new(crate::config::Config::default(), ctx);
+        // The directory is only read during construction.
+        drop(dir);
+        app
     }
 
-    #[test]
-    fn braces_in_nix_strings_must_not_end_configuration_block() {
-        let configs = actions::parse_flake_configs(
-            r#"{
-  nixosConfigurations = {
-    first = build { message = "}"; };
-    second = build {};
-  };
-}"#,
-        );
-        assert_eq!(configs, vec!["first", "second"]);
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
-    #[test]
-    fn tilde_target_must_be_expanded_before_command_execution() {
-        let mut config = config::Config::default();
-        config.general.flake_target = "~/#host".to_string();
-        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
-        if !home.exists() {
-            assert!(actions::detect_flake_context(&config).is_err());
-            return;
-        }
-        let context = actions::detect_flake_context(&config).unwrap();
-        assert!(
-            !context.flake_target.starts_with('~'),
-            "Command receives literal unexpanded target: {}",
-            context.flake_target
-        );
-    }
-
-    #[test]
-    fn unicode_input_must_remain_visible_after_horizontal_scrolling() {
-        let backend = ratatui::backend::TestBackend::new(30, 15);
-        let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        let input = tui_input::Input::new("界".repeat(40));
+    fn render(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
         terminal
-            .draw(|frame| {
-                ui::input_modal::render_input_modal(
-                    frame,
-                    frame.area(),
-                    "test",
-                    &input,
-                    "",
-                    "",
-                    &theme::Theme::default(),
-                );
-            })
-            .unwrap();
-        assert!(
-            terminal
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .any(|cell| cell.symbol().contains('界')),
-            "Input vanished: display-cell scroll offset was used as a character index"
-        );
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
     }
 
     #[test]
-    fn long_closure_search_must_not_panic() {
-        let result = std::panic::catch_unwind(|| {
-            let backend = ratatui::backend::TestBackend::new(80, 30);
-            let mut terminal = ratatui::Terminal::new(backend).unwrap();
-            let state = app::ClosureDiffState {
-                items: Vec::new(),
-                filtered_indices: Vec::new(),
-                search_input: tui_input::Input::new("x".repeat(usize::from(u16::MAX))),
-                scroll_offset: 0,
-                is_identical_closure: false,
-                on_confirm_task: None,
-                return_screen: Box::new(app::Screen::TopMenu),
-                title_suffix: String::new(),
-            };
-            terminal
-                .draw(|frame| {
-                    ui::closure_diff::render_closure_diff(
-                        frame,
-                        frame.area(),
-                        &state,
-                        &theme::Theme::default(),
-                    );
-                })
-                .unwrap();
-        });
-        assert!(
-            result.is_ok(),
-            "Long user input overflowed cursor coordinates"
+    fn sections_without_git_hide_changes_and_history() {
+        let app = app();
+        assert_eq!(
+            app.sections(),
+            [Section::Overview, Section::Inputs, Section::Generations]
         );
+        assert_eq!(app.targets.len(), 2);
+        assert_eq!(app.inputs.len(), 1);
+    }
+
+    #[test]
+    fn navigation_marks_inputs_and_switches_target() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.section, Section::Inputs);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.marked.contains("nixpkgs"));
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.ctx.target, Target::home("me@box"));
+        press(&mut app, KeyCode::Char('?'));
+        assert!(matches!(app.modal, Some(Modal::Help(_))));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn rebuild_keys_queue_a_build_job() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(
+            app.pending,
+            Some(crate::app::Job::Run(crate::app::Request {
+                build: true,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn interface_renders_at_small_and_large_sizes() {
+        let mut app = app();
+        for (width, height) in [(20, 5), (80, 24), (200, 60)] {
+            for section in ["1", "2", "3"] {
+                press(&mut app, KeyCode::Char(section.chars().next().unwrap()));
+                let screen = render(&app, width, height);
+                if width >= 80 {
+                    assert!(screen.contains("flaker"), "{screen}");
+                }
+            }
+        }
+        press(&mut app, KeyCode::Char('?'));
+        assert!(render(&app, 80, 24).contains("Keys"));
+    }
+
+    #[test]
+    fn long_unicode_search_input_stays_visible_and_does_not_panic() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('/'));
+        for _ in 0..200 {
+            press(&mut app, KeyCode::Char('界'));
+        }
+        let screen = render(&app, 40, 12);
+        assert!(screen.contains('界'));
     }
 }

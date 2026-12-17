@@ -1,30 +1,84 @@
-.TH FLAKER 1 "September 2026" "flaker 0.2.0" "User Commands"
+.TH FLAKER 1 "December 2026" "flaker 0.3.0" "User Commands"
 .SH NAME
-flaker \- Interactive TUI manager for NixOS Flakes
+flaker \- manage a NixOS flake: build, review, switch, update, clean
 .SH SYNOPSIS
 .B flaker
 [\fIOPTIONS\fR]
+.br
+.B flaker
+[\fIOPTIONS\fR] \fICOMMAND\fR [\fIARGS\fR]
 .SH DESCRIPTION
-\fBflaker\fR is a fast, keyboard-driven terminal user interface for managing NixOS configurations with Flakes and Git. It provides instant rebuilds, updates, generation inspection, garbage collection, automatic Git commits after successful builds, and a shortcut to an external Git client (lazygit by default) for history and rollbacks.
+\fBflaker\fR builds a NixOS or Home Manager configuration once, shows which
+packages change, and activates it after you confirm. It can update flake inputs
+(showing which revisions changed), list generations together with the commits
+that built them, roll back, and clean old generations and garbage.
+Git is optional: after a successful operation Flaker offers a commit with a
+suggested message, according to the \fB[git]\fR settings.
+Without a command, an interactive interface opens.
+.SH COMMANDS
+.TP
+\fBswitch\fR | \fBboot\fR | \fBtest\fR | \fBbuild\fR
+Build, show package changes, then activate now and on boot, on next boot only,
+until reboot, or not at all.
+Options: \fB\-u\fR/\fB\-\-update\fR update all inputs first;
+\fB\-i\fR/\fB\-\-input\fR \fINAME\fR update one input first (repeatable);
+\fB\-r\fR/\fB\-\-rev\fR \fIREV\fR build a commit instead of the working tree;
+\fB\-y\fR/\fB\-\-yes\fR do not ask;
+\fB\-m\fR/\fB\-\-message\fR \fIMSG\fR commit message;
+\fB\-\-commit\fR, \fB\-n\fR/\fB\-\-no\-commit\fR, \fB\-\-push\fR, \fB\-\-no\-push\fR.
+.TP
+\fBupdate\fR [\fIINPUT\fR...]
+Update inputs, show the lock changes with compare links, offer to commit \fIflake.lock\fR.
+.TP
+\fBdiff\fR [\fIREV\fR [\fIREV\fR]]
+Package changes of the working tree, of a commit, or between two commits, relative to the active system.
+.TP
+\fBgens\fR
+List generations with the commit each one was built from (when built by Flaker).
+.TP
+\fBrollback\fR [\fIGEN\fR]
+Activate the previous or the given generation.
+.TP
+\fBclean\fR
+Delete old generations, collect garbage and refresh boot entries.
+\fB\-k\fR/\fB\-\-keep\fR \fIN\fR, \fB\-K\fR/\fB\-\-keep\-since\fR \fIAGE\fR,
+\fB\-\-gcroots\fR, \fB\-\-optimise\fR, \fB\-\-no\-home\fR, \fB\-n\fR/\fB\-\-dry\-run\fR, \fB\-y\fR.
+.TP
+\fBsearch\fR \fIQUERY\fR
+Search the nixpkgs revision locked by the flake.
+.TP
+\fBhosts\fR, \fBgit\fR, \fBedit\fR [\fIFILE\fR]
+List configurations; open the Git client; open the flake in an editor.
 .SH OPTIONS
 .TP
-\fB\-h\fR, \fB\-\-help\fR
-Print help information.
+\fB\-f\fR, \fB\-\-flake\fR \fIREF\fR
+Flake path or reference, optionally with \fI#name\fR.
 .TP
-\fB\-V\fR, \fB\-\-version\fR
-Print version information.
+\fB\-H\fR, \fB\-\-host\fR \fINAME\fR
+Configuration name (default: this host).
+.TP
+\fB\-\-home\fR
+Operate on a Home Manager configuration (\fIhomeConfigurations\fR).
+.TP
+\fB\-h\fR, \fB\-\-help\fR; \fB\-V\fR, \fB\-\-version\fR
+Print help or version.
 .SH ENVIRONMENT
 .TP
-\fBFLAKER_DIR\fR, \fBFLAKE_DIR\fR
-Override the directory containing the NixOS flake (supports tilde expansion \fI~/...\fR).
+\fBFLAKER_TARGET\fR, \fBFLAKER_DIR\fR, \fBNH_FLAKE\fR
+Select the flake (and optionally the configuration).
 .TP
-\fBFLAKER_TARGET\fR, \fBFLAKE_TARGET\fR
-Override the NixOS flake target string (e.g. \fI/etc/nixos#myhost\fR).
+\fBNO_COLOR\fR
+Disable colors.
 .TP
-\fBXDG_CONFIG_HOME\fR
-Path to custom XDG configuration directory (defaults to \fI~/.config\fR).
-.SH CONFIGURATION
-Configuration is stored in \fI~/.config/flaker/config.toml\fR (or \fI$XDG_CONFIG_HOME/flaker/config.toml\fR).
+\fBXDG_CONFIG_HOME\fR, \fBXDG_STATE_HOME\fR
+Locations of \fIflaker/config.toml\fR and the history \fIflaker/history.jsonl\fR.
+.SH FILES
+.TP
+\fI~/.config/flaker/config.toml\fR
+Configuration: \fB[general]\fR, \fB[git]\fR, \fB[clean]\fR, \fB[keybindings]\fR.
+.TP
+\fI~/.local/state/flaker/history.jsonl\fR
+Which store path was activated from which commit.
 .SH AUTHORS
 Written by tw1xale <https://github.com/tw1xale/flaker>.
 .SH BUGS

@@ -1,5 +1,47 @@
 #compdef flaker
 
-_arguments \
-    '(-h --help)'{-h,--help}'[Print help information]' \
-    '(-V --version)'{-V,--version}'[Print version information]'
+local -a commands
+commands=(
+    'switch:build, review and activate now'
+    'boot:build, review and use on next boot'
+    'test:build, review and activate until reboot'
+    'build:build and show package changes'
+    'update:update flake inputs'
+    'diff:package changes of the tree or commits'
+    'gens:list generations'
+    'rollback:activate an earlier generation'
+    'clean:delete old generations and collect garbage'
+    'search:search the locked nixpkgs'
+    'hosts:list configurations'
+    'git:open the Git client'
+    'edit:open the flake in an editor'
+)
+
+_arguments -C \
+    '(-f --flake)'{-f,--flake}'[flake path or reference]:flake:_files -/' \
+    '(-H --host)'{-H,--host}'[configuration name]:name:' \
+    '--home[Home Manager configuration]' \
+    '(-h --help)'{-h,--help}'[print help]' \
+    '(-V --version)'{-V,--version}'[print version]' \
+    '(-u --update)'{-u,--update}'[update all inputs first]' \
+    '*'{-i,--input}'[update this input first]:input:' \
+    '(-r --rev)'{-r,--rev}'[build a commit]:revision:' \
+    '(-y --yes)'{-y,--yes}'[do not ask]' \
+    '(-m --message)'{-m,--message}'[commit message]:message:' \
+    '--commit[commit without asking]' \
+    '--no-commit[never commit]' \
+    '--push[push without asking]' \
+    '--no-push[never push]' \
+    '(-k --keep)'{-k,--keep}'[generations to keep]:count:' \
+    '(-K --keep-since)'{-K,--keep-since}'[keep younger than age]:age:' \
+    '--gcroots[remove result/.direnv roots]' \
+    '--optimise[deduplicate the store]' \
+    '--no-home[keep Home Manager generations]' \
+    '--dry-run[only show the plan]' \
+    '1: :->command' \
+    '*:: :->args'
+
+case $state in
+    command) _describe 'command' commands ;;
+    args) [[ $words[1] == edit ]] && _files ;;
+esac

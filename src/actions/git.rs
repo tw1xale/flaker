@@ -210,6 +210,267 @@ pub fn open_client(dir: &Path, needs_sudo: bool, command: &[&str]) -> Result<()>
     Ok(())
 }
 
+/// One changed path from `git status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    /// Two-letter porcelain code: index then worktree, `??` for untracked.
+    pub code: String,
+    pub path: String,
+}
+
+impl FileChange {
+    pub fn is_untracked(&self) -> bool {
+        self.code == "??"
+    }
+}
+
+/// Branch, upstream distance and changed files of the checkout.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoStatus {
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u64,
+    pub behind: u64,
+    pub changes: Vec<FileChange>,
+}
+
+impl RepoStatus {
+    pub fn is_dirty(&self) -> bool {
+        !self.changes.is_empty()
+    }
+
+    pub fn untracked(&self) -> Vec<String> {
+        self.changes
+            .iter()
+            .filter(|c| c.is_untracked())
+            .map(|c| c.path.clone())
+            .collect()
+    }
+}
+
+/// Parse `git status --porcelain=v2 --branch -z`.
+pub fn parse_status(raw: &[u8]) -> RepoStatus {
+    let text = String::from_utf8_lossy(raw);
+    let mut status = RepoStatus::default();
+    let mut records = text.split('\0');
+    while let Some(record) = records.next() {
+        if let Some(header) = record.strip_prefix("# ") {
+            let (key, value) = header.split_once(' ').unwrap_or((header, ""));
+            match key {
+                "branch.oid" if value != "(initial)" => status.head = Some(value.to_string()),
+                "branch.head" if value != "(detached)" => status.branch = Some(value.to_string()),
+                "branch.upstream" => status.upstream = Some(value.to_string()),
+                "branch.ab" => {
+                    for part in value.split_whitespace() {
+                        if let Some(n) = part.strip_prefix('+') {
+                            status.ahead = n.parse().unwrap_or(0);
+                        } else if let Some(n) = part.strip_prefix('-') {
+                            status.behind = n.parse().unwrap_or(0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let mut fields = record.splitn(2, ' ');
+        let kind = fields.next().unwrap_or("");
+        let rest = fields.next().unwrap_or("");
+        let change = match kind {
+            // 1 XY sub mH mI mW hH hI path
+            "1" => rest
+                .splitn(8, ' ')
+                .collect::<Vec<_>>()
+                .split_first()
+                .and_then(|(xy, tail)| tail.get(6).map(|path| (xy.to_string(), path.to_string()))),
+            // 2 XY sub mH mI mW hH hI Xscore path NUL origPath
+            "2" => {
+                let parsed = rest.splitn(9, ' ').collect::<Vec<_>>();
+                let _original = records.next();
+                parsed.split_first().and_then(|(xy, tail)| {
+                    tail.get(7).map(|path| (xy.to_string(), path.to_string()))
+                })
+            }
+            // u XY sub m1 m2 m3 mW h1 h2 h3 path
+            "u" => rest
+                .splitn(10, ' ')
+                .collect::<Vec<_>>()
+                .split_first()
+                .and_then(|(xy, tail)| tail.get(8).map(|path| (xy.to_string(), path.to_string()))),
+            "?" => Some(("??".to_string(), rest.to_string())),
+            _ => None,
+        };
+        if let Some((code, path)) = change
+            && !path.is_empty()
+        {
+            status.changes.push(FileChange {
+                code: code.replace('.', " "),
+                path,
+            });
+        }
+    }
+    status
+}
+
+/// Current branch, upstream distance (as of the last fetch) and changes.
+pub fn status(dir: &Path) -> Result<RepoStatus> {
+    let output = checked_output(
+        dir,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+        ],
+    )?;
+    Ok(parse_status(&output.stdout))
+}
+
+/// Make new files visible to Nix without staging their content (`git add -N`).
+pub fn intent_to_add(dir: &Path, needs_sudo: bool, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["--literal-pathspecs", "add", "--intent-to-add", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    mutation(dir, needs_sudo, &args, "TRACKING NEW FILES")
+}
+
+/// Stage everything and commit; false when there was nothing to commit.
+pub fn commit_all(dir: &Path, needs_sudo: bool, message: &str) -> Result<bool> {
+    commit_changes(dir, needs_sudo, message, ".")
+}
+
+pub fn fetch(dir: &Path, needs_sudo: bool) -> Result<()> {
+    mutation(
+        dir,
+        needs_sudo,
+        &["fetch", "--quiet"],
+        "FETCHING FROM REMOTE",
+    )
+}
+
+/// Integrate upstream commits only when no merge is needed.
+pub fn pull_fast_forward(dir: &Path, needs_sudo: bool) -> Result<()> {
+    mutation(
+        dir,
+        needs_sudo,
+        &["pull", "--ff-only"],
+        "PULLING FROM REMOTE",
+    )
+}
+
+/// Full hash of HEAD, None in a repository without commits.
+pub fn head(dir: &Path) -> Result<Option<String>> {
+    let output = run_silent(read_command(dir).args(["rev-parse", "--verify", "-q", "HEAD"]))?;
+    match output.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        )),
+        Some(1) => Ok(None),
+        _ => {
+            check_output(&output, "rev-parse")?;
+            Ok(None)
+        }
+    }
+}
+
+/// Resolve a revision such as `HEAD~2` or a short hash to a full commit hash.
+pub fn resolve(dir: &Path, rev: &str) -> Result<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let output = checked_output(dir, &["rev-parse", "--verify", "--end-of-options", &spec])?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Subject line of a commit, if it exists.
+pub fn subject(dir: &Path, rev: &str) -> Option<String> {
+    let output =
+        run_silent(read_command(dir).args(["log", "-1", "--format=%s", "--end-of-options", rev]))
+            .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Recent history as (hash, subject, unix time) for the log panel.
+pub fn recent_commits(dir: &Path, limit: usize) -> Result<Vec<(String, String, i64)>> {
+    let count = format!("-{limit}");
+    let output = run_silent(read_command(dir).args(["log", &count, "--format=%H%x1f%s%x1f%ct"]))?;
+    if !output.status.success() {
+        // A repository without commits has no history yet.
+        return Ok(Vec::new());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\x1f');
+            let hash = parts.next()?.to_string();
+            let subject = parts.next()?.to_string();
+            let time = parts.next()?.parse().ok()?;
+            Some((hash, subject, time))
+        })
+        .collect())
+}
+
+/// Plain-text diff of one changed path against HEAD (new files in full).
+pub fn diff_file(dir: &Path, change: &FileChange) -> Result<String> {
+    let output = if change.is_untracked() {
+        run_silent(read_command(dir).args([
+            "diff",
+            "--no-color",
+            "--no-index",
+            "--",
+            "/dev/null",
+            &change.path,
+        ]))?
+    } else {
+        let output = run_silent(read_command(dir).args([
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "HEAD",
+            "--",
+            &change.path,
+        ]))?;
+        if output.status.success() {
+            output
+        } else {
+            // No HEAD yet: show what is staged.
+            run_silent(read_command(dir).args([
+                "--literal-pathspecs",
+                "diff",
+                "--no-color",
+                "--cached",
+                "--",
+                &change.path,
+            ]))?
+        }
+    };
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        check_output(&output, "diff")?;
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Diff of the commit itself, for the history view.
+pub fn show_commit(dir: &Path, rev: &str) -> Result<String> {
+    let output = checked_output(
+        dir,
+        &[
+            "show",
+            "--no-color",
+            "--stat",
+            "--patch",
+            "--end-of-options",
+            rev,
+        ],
+    )?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +595,49 @@ mod tests {
             "notes.txt"
         );
         assert_eq!(repo.git(&["show", "HEAD:flake.lock"]), "new");
+    }
+
+    #[test]
+    fn porcelain_v2_status_is_parsed() {
+        let raw = b"# branch.oid 0123abcd\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -1\x001 .M N... 100644 100644 100644 aaa bbb configuration.nix\x002 R. N... 100644 100644 100644 aaa bbb R100 hosts/new name.nix\0hosts/old.nix\0? new.nix\0";
+        let status = parse_status(raw);
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        assert_eq!((status.ahead, status.behind), (2, 1));
+        let paths: Vec<&str> = status.changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["configuration.nix", "hosts/new name.nix", "new.nix"]
+        );
+        assert_eq!(status.changes[0].code, " M");
+        assert_eq!(status.untracked(), ["new.nix"]);
+    }
+
+    #[test]
+    fn status_and_intent_to_add_on_real_repository() {
+        let repo = Repo::new();
+        repo.write("flake.nix", "{}");
+        repo.commit("initial");
+        repo.write("hosts/new.nix", "{}");
+        let before = status(&repo.0).unwrap();
+        assert_eq!(before.untracked(), ["hosts/new.nix"]);
+        intent_to_add(&repo.0, false, &before.untracked()).unwrap();
+        let after = status(&repo.0).unwrap();
+        assert!(after.untracked().is_empty());
+        assert!(after.is_dirty());
+        let head_hash = head(&repo.0).unwrap().unwrap();
+        assert_eq!(resolve(&repo.0, "HEAD").unwrap(), head_hash);
+        assert_eq!(subject(&repo.0, &head_hash).as_deref(), Some("initial"));
+        assert_eq!(recent_commits(&repo.0, 5).unwrap().len(), 1);
+        let diff = diff_file(&repo.0, &after.changes[0]).unwrap();
+        assert!(diff.contains("hosts/new.nix"), "{diff}");
+    }
+
+    #[test]
+    fn git_status_failure_must_not_mean_clean_tree() {
+        let dir = crate::test_support::TempDir::new();
+        std::fs::write(dir.join(".git"), "gitdir: missing-git-dir\n").unwrap();
+        assert!(has_uncommitted_changes(&dir).is_err());
+        assert!(status(&dir).is_err());
+        assert!(has_staged_changes(&dir).is_err());
     }
 }

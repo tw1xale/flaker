@@ -1,265 +1,172 @@
 <p align="center">
   <h1 align="center">❄️ Flaker</h1>
   <p align="center">
-    <strong>An interactive, aesthetic TUI manager for administering NixOS Flakes</strong>
+    <strong>One place to run your NixOS flake: build, review, switch, update, clean — and commit when you want to.</strong>
   </p>
   <p align="center">
-    <a href="https://github.com/tw1xale/flaker/releases"><img src="https://img.shields.io/github/v/release/tw1xale/flaker?color=89b4fa&label=Release&logo=github&style=flat-square" alt="GitHub Release"></a>
+    <a href="https://github.com/tw1xale/flaker/releases"><img src="https://img.shields.io/github/v/release/tw1xale/flaker?label=Release&logo=github&style=flat-square" alt="GitHub Release"></a>
     <a href="https://nixos.org"><img src="https://img.shields.io/badge/NixOS-Flakes-5277C3?logo=nixos&logoColor=white&style=flat-square" alt="NixOS Flakes"></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-2024_Edition-dea584?logo=rust&logoColor=white&style=flat-square" alt="Rust 2024"></a>
-    <a href="https://github.com/ratatui/ratatui"><img src="https://img.shields.io/badge/UI-Ratatui-cba6f7?style=flat-square" alt="Ratatui"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-a6e3a1?style=flat-square" alt="License: MIT"></a>
   </p>
 </p>
 
 ---
 
-<p align="center">
-  <img src="assets/demo.gif" alt="Flaker Interactive Demonstration" width="100%">
-</p>
+Flaker is a terminal tool for NixOS flakes, in the spirit of `nh`, with an
+interactive interface and Git that stays out of the way until you want it.
 
----
+```text
+ ❄ flaker  nixos:home  ·  gen 908  ·  26.11.20261215.1  ·   main  ● 2 changed
+                   │╭ Generations ───────────────╮╭ Generation 908 ───────────────────────────╮
+  1 Overview     1 ││●  908  37m  d542474         ││ state       current, booted               │
+  2 Inputs       6 ││   907  42m  c4a3945         ││ created     2026-12-17 11:52 UTC (37m ago)│
+▌ 3 Generations 10 ││   906  53m                  ││ NixOS       26.11.20261215.1a16474        │
+  4 Changes      2 ││◌  904   1h                  ││ commit      d542474 telegram from unstable│
+  5 History    200 ││   903   1h                  ││                                           │
+                   │╰─────────────────────────────╯╰───────────────────────────────────────────╯
+ ⏎  diff  a  activate  o  rebuild commit  s  switch  b  boot  t  test  B  build  u  update  x  clean
+```
 
-## ⚡ Highlights
+## Highlights
 
-- 🔨 **Instant NixOS Operations**: Rebuild & switch, update lockfile, full cycle update, and verification builds with single keystrokes.
-- 📜 **Git Integration**: Automatic commit & push after a successful build, plus one-key access to [lazygit](https://github.com/jesseduffield/lazygit) for history, diffs and rollbacks.
-- 🎨 **Adaptive Theming**: 8 built-in palettes (**Catppuccin** Mocha/Macchiato/Frappé/Latte, **Nord**, **Tokyo Night**, **Dracula**, **Gruvbox**) + custom HEX color overrides.
-- ⌨️ **Ergonomic Controls**: Instant single-digit selection (`1`, `2`, `3`...), fixed `q` shortcut for Back/Exit, and full key rebinding via `config.toml`.
-- 🛡️ **Safe & Intelligent**: Destructive actions require modal confirmation; non-root user configurations run cleanly without unnecessary `sudo`.
-- 🪟 **Terminal Transparent**: Never forces an opaque background fill, matching your terminal emulator's blur and opacity out of the box.
+- **Build once, review, then activate.** Flaker runs a single `nix build`, shows
+  which packages are updated, added, removed or rebuilt, and activates the very
+  same closure (`nixos-rebuild --store-path`) after you confirm. Builds go through
+  [nix-output-monitor](https://github.com/maralorn/nix-output-monitor) when `nom` is installed.
+- **switch, boot, test, build** for NixOS, and **switch** for standalone Home
+  Manager configurations (`homeConfigurations`).
+- **Readable updates.** After `update`, every changed input is listed with old
+  and new revision, date, and a GitHub compare link. Update all inputs or only marked ones.
+- **Generations that know their commit.** Flaker records which commit (and
+  whether the tree was dirty) produced each activated closure, so the generation
+  list shows `908 · d542474 telegram from unstable`. Roll back to a generation,
+  or rebuild and switch to the commit that built it.
+- **Build any commit without touching your checkout** (`flaker diff HEAD~3`,
+  `flaker switch --rev v1.2`) — the tree is built from `git+file://…?rev=…`.
+- **Git is optional.** Flaker never commits silently by default: after a
+  switch/boot/test or an update it *asks*, with a suggested message such as
+  `flake: update nixpkgs` plus the package changes. `git.commit` / `git.push`
+  can be `ask`, `always` or `never`. New files that Nix would ignore are offered
+  for `git add -N`. It fetches before updates and warns when the branch is behind.
+- **Cleanup like nh.** Keep the newest *N* generations and anything younger than
+  an age, optionally remove stale `result`/`.direnv` GC roots, collect garbage,
+  refresh boot entries, deduplicate the store.
+- **Search** the nixpkgs revision your flake has locked.
+- **Terminal colors only.** No themes to configure: the interface uses your
+  terminal's palette and respects `NO_COLOR`.
 
----
+## Commands
 
-## 🎨 Theme & Mode Gallery
+```text
+flaker                         interactive interface
+flaker switch | boot | test    build, show changes, activate
+flaker build                   build and show what would change
+    -u / -i <input>            update all / one input first
+    -r <rev>                   build a commit instead of the working tree
+    -y, -m <msg>, --commit, -n/--no-commit, --push, --no-push
+flaker update [input...]       update inputs, show the lock changes
+flaker diff [rev [rev]]        package changes of the tree, a commit, or two commits
+flaker gens                    generations with their commits
+flaker rollback [gen]          activate the previous (or given) generation
+flaker clean [-k N] [-K 7d] [--gcroots] [--optimise] [-n]
+flaker search <query>          search the locked nixpkgs
+flaker hosts | git | edit [file]
 
-<table>
-  <tr>
-    <th width="50%" align="center">❄️ Nord Palette</th>
-    <th width="50%" align="center">🍂 Gruvbox Palette</th>
-  </tr>
-  <tr>
-    <td align="center"><img src="assets/nord.png" alt="Nord Theme" width="100%"></td>
-    <td align="center"><img src="assets/gruvbox.png" alt="Gruvbox Theme" width="100%"></td>
-  </tr>
-  <tr>
-    <th width="50%" align="center">☕ Latte Palette</th>
-    <th width="50%" align="center">🔢 Classic Mode (<code>enable_quick_digits = false</code>)</th>
-  </tr>
-  <tr>
-    <td align="center"><img src="assets/latte.png" alt="Latte Theme" width="100%"></td>
-    <td align="center"><img src="assets/nonbuttons.png" alt="Classic Mode" width="100%"></td>
-  </tr>
-</table>
+global: -f/--flake <ref[#name]>  -H/--host <name>  --home
+```
 
----
+## Interface
 
-## 📦 Declarative Installation (Flakes)
+Three columns: sections on the left, the items of the section in the middle,
+details on the right. The action bar at the bottom shows the keys that apply.
 
-> [!NOTE]
-> Flaker requires a [Nerd Font](https://www.nerdfonts.com/) (or a Nerd Font patched terminal font) to display its icons correctly.
+| Section     | Shows                                         | Keys                              |
+|-------------|-----------------------------------------------|-----------------------------------|
+| Overview    | configurations of the flake, system summary   | `⏎` use this configuration        |
+| Inputs      | inputs with their age and locked revision     | `␣` mark, `u` update, `U` + switch |
+| Generations | generations, linked commits                   | `⏎` compare, `a` activate, `o` rebuild its commit |
+| Changes     | working tree changes with diffs (Git only)    | `⏎`/`e` edit, `c` commit          |
+| History     | commits with their diffs (Git only)           | `⏎` build & compare, `o` switch to it |
 
-### 1. Add to your system `flake.nix`
+Everywhere: `s` switch, `b` boot, `t` test, `B` build, `x` clean, `/` search,
+`g` lazygit, `f`/`p`/`P` fetch/pull/push, `1`–`5` or `tab` sections, `?` all keys.
 
-Add Flaker to your `inputs`:
+## Installation
+
+Add the input to your system flake:
 
 ```nix
 {
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    
-    # Flaker input
-    flaker.url = "github:tw1xale/flaker";
-  };
-
-  outputs = { self, nixpkgs, flaker, ... }@inputs: {
-    nixosConfigurations.home = nixpkgs.lib.nixosSystem {
-      system = "x86_64-linux";
-      specialArgs = { inherit inputs; };
-      modules = [
-        ./configuration.nix
-      ];
-    };
-  };
+  inputs.flaker.url = "github:tw1xale/flaker";
 }
 ```
 
-### 2. Add package to `configuration.nix` (or `home.nix`)
+and the package to your configuration:
 
 ```nix
 { pkgs, inputs, ... }:
-
 {
   environment.systemPackages = [
     inputs.flaker.packages.${pkgs.stdenv.hostPlatform.system}.default
-    pkgs.lazygit # optional: used by the "Git" menu item
+    pkgs.nix-output-monitor  # optional: nicer build output
+    pkgs.lazygit             # optional: the `g` key
   ];
 }
 ```
 
-*(Alternatively, use the overlay: `nixpkgs.overlays = [ inputs.flaker.overlays.default ];` and add `pkgs.flaker` to your packages).*
+Or try it without installing: `nix run github:tw1xale/flaker`.
 
-After rebuilding (`nixos-rebuild switch`), the `flaker` command is available in your shell:
+## Finding the flake
 
-```bash
-flaker
-```
+`--flake`, then `FLAKER_TARGET` / `FLAKER_DIR` / `NH_FLAKE`, then
+`general.flake_target` / `general.flake_dir`, then the first of `.`,
+`~/.config/nixos`, `~/dotfiles/nixos`, `~/dotfiles`, `~/nixos-config`, `~/nixos`
+and `/etc/nixos` that contains `flake.nix`. The configuration matching the
+hostname (or user name) is chosen; `--host` overrides it.
+Root-owned flakes such as `/etc/nixos` are updated and committed through `sudo`,
+with your own Git name and email.
 
----
+## Configuration
 
-## 🚀 Quick Run (Without Installing)
-
-You can run Flaker directly without modifying your system configuration:
-
-```bash
-nix run github:tw1xale/flaker
-```
-
----
-
-## 🗂️ Menu Structure & Features
-
-All system administration actions are categorized into clean submenus:
-
-### 🔨 Updates
-- **Rebuild System (`rebuild switch`)**: Checks for uncommitted changes, prompts for a commit message (with sensible default), stages changes, test-builds, commits only after a successful build, switches configuration, and pushes to remote.
-- **Update Lockfile (`flake update`)**: Updates `flake.lock`, commits only the lockfile, and pushes to remote.
-- **Full Cycle (`update + switch`)**: Runs `flake update`, test-builds, commits only `flake.lock` (other edits stay untouched), activates the new generation, and pushes to remote.
-- **Test Build**: Executes `nixos-rebuild build` to verify configuration compilation without activating it on the running system.
-
-### 🧹 Maintenance
-- **Clean Garbage & Optimize Store**: Two-step cleanup (`nix-collect-garbage -d`, or `--delete-older-than <age>` when `general.gc_delete_older_than` is set → `nix-store --optimise`). *Requires confirmation.*
-- **System Generations History**: Inspects all system generations in an interactive, scrollable pager.
-
-### 📜 Git
-- **Open Git Client**: Opens [lazygit](https://github.com/jesseduffield/lazygit) (or the client set in `general.git_client`) in the flake directory for history, diffs, restores and rollbacks. For root-owned flakes such as `/etc/nixos` it runs through `sudo` with your own Git name and email, so commits are not authored by root.
-- **Automatic commits stay in Flaker**: Rebuild, lockfile update, full cycle and selective update commit and push for you after a successful test build. Flaker only ever performs a plain `git push`, never a force push.
-- **Rolling back**: revert or restore in lazygit, then run **Rebuild System** to test-build, commit and switch.
-
----
-
-## ⚙️ Universal Auto-Discovery
-
-Flaker automatically discovers your NixOS setup, permissions, and Git integration:
-
-- **Smart Directory Discovery**: Searches current directory (`.`), `~/.config/nixos`, `~/dotfiles/nixos`, `~/dotfiles`, `~/nixos-config`, `~/nixos`, and `/etc/nixos`.
-- **Target Auto-Detection**: Inspects `flake.nix` and matches `nixosConfigurations.<name>` against your system hostname or username.
-- **Root & User-Space Support**: If your configuration resides in your home directory, Git and Flake operations run without `sudo`. `sudo` is only invoked when elevated privileges are actually required (e.g. `nixos-rebuild switch` or `/etc/nixos`).
-- **Standalone / Non-Git Support**: Non-Git flake repositories work seamlessly out-of-the-box without Git prompts or errors.
-
-To explicitly override the target or directory, use the environment variables:
-
-```bash
-# Explicit target override
-FLAKER_TARGET="/home/username/dotfiles#my-host" flaker
-
-# Explicit directory override
-FLAKER_DIR="/home/username/dotfiles" flaker
-```
-
----
-
-## ⌨️ Custom Configuration (`config.toml`)
-
-Flaker automatically creates a configuration file at `~/.config/flaker/config.toml` (or `~/.config/flaker.toml`) on first launch with sensible defaults.
+`~/.config/flaker/config.toml` is created on first run:
 
 ```toml
-# ~/.config/flaker/config.toml
-
 [general]
-# Explicit flake directory path (leave empty for automatic detection)
-# Examples: "/etc/nixos", "~/dotfiles/nixos", "~/my-config"
-flake_dir = ""
-
-# Explicit flake target (leave empty for automatic detection)
-# Examples: "/etc/nixos#hostname", "~/dotfiles#my-user"
-flake_target = ""
-
-# Keep generations newer than this age during cleanup (e.g. "14d").
-# Leave empty to delete every generation except the current one.
-gc_delete_older_than = ""
-
-# Git client opened from the "Git" menu item; runs in the flake directory.
-# Examples: "lazygit", "gitui", "tig"
+flake_dir = ""            # or flake_target = "~/dotfiles#laptop"
 git_client = "lazygit"
+editor = ""               # empty: $VISUAL / $EDITOR
+nom = true                # use nix-output-monitor when installed
 
-[theme]
-# Color palette. Available built-in options:
-# "mocha" (default), "macchiato", "frappe", "latte",
-# "nord", "tokyonight", "dracula", "gruvbox"
-# Or use any custom palette name, or a path to a theme file (e.g. "~/.config/flaker/themes/custom.toml")
-palette = "mocha"
+[git]
+commit = "ask"            # ask | always | never
+push = "ask"
+fetch_before_update = true
+track_new_files = true    # offer git add -N for new files
 
-# Optional custom color overrides (HEX format like "#89b4fa" or color names like "cyan"):
-# border = "#89b4fa"
-# accent = "#cba6f7"
-# selected = "#f9e2af"
-# header_title = "#89dceb"
-
-# Define your own custom palettes directly in config.toml:
-# [palettes.cyberpunk]
-# base = "mocha"           # Optional base palette to inherit unset colors from
-# border = "#ff007f"
-# header_title = "#00f0ff"
-# secondary_info = "#7928ca"
-# muted_text = "#a0a0a0"
-# faint_hint = "#505050"
-# warning = "#f5a623"
-# danger = "#ff0055"
-# success = "#00ff66"
-# accent = "#b800ff"
-# selected = "#ffe600"
-# text = "#ffffff"
-# neutral_text = "#e0e0e0"
-
-# Alternatively, place standalone palette files in ~/.config/flaker/themes/<name>.toml
-
-[commit_templates]
-# Default commit messages for automatic actions
-rebuild = "rebuild"
-flake_update = "flake update"
-full_cycle = "full update"
+[clean]
+keep = 3
+# keep_since = "7d"
+home = true
+gcroots = false
+optimise = false
 
 [keybindings]
-# Enable instant single-digit selection (1, 2, 3...) for menu items
-enable_quick_digits = true
-
-# Key assigned to the Back / Exit menu item (e.g. "q", "b", "Esc")
-back_item_key = "q"
-
-# Navigation keys
 up = ["Up", "k"]
 down = ["Down", "j"]
-page_up = ["PageUp"]
-page_down = ["PageDown"]
-home = ["Home"]
-end = ["End"]
-
-# Action keys
-select = ["Enter"]
-back = ["Esc"]
-quit = ["q", "Ctrl-c"]
-clear_input = ["Ctrl-u"]
 ```
 
----
+Configs from 0.2 still load; the old `[theme]`, palette and commit template
+settings are ignored.
 
-## 🛠️ Local Development
+## Development
 
 ```bash
-# Enter development shell
 nix develop
-
-# Run test suite
 cargo test
-
-# Build debug / release binary
-cargo build --release
+cargo clippy --all-targets --all-features -- -D warnings
 ```
 
----
+## License
 
-## 📄 License
-
-This project is licensed under the [MIT License](LICENSE).
-
+[MIT](LICENSE)

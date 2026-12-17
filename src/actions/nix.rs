@@ -1,42 +1,599 @@
-use crate::actions::{make_cmd, run_silent, run_visible};
-use anyhow::{Context, Result};
+//! Building, activating, comparing and cleaning NixOS and Home Manager generations.
+use crate::actions::{
+    FlakeContext, Target, TargetKind, TerminalSuspender, find_program, make_cmd, run_checked,
+    run_silent, sudo_prefix,
+};
+use anyhow::{Context, Result, bail};
 use std::fs;
-use std::path::Path;
-use std::process::Command;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const NIX_FEATURES: [&str; 2] = ["--extra-experimental-features", "nix-command flakes"];
+pub const SYSTEM_PROFILE: &str = "/nix/var/nix/profiles/system";
 
 /// Reads the current active NixOS system generation number (read-only, no sudo).
 pub fn get_system_generation() -> String {
-    if let Ok(target) = fs::read_link("/nix/var/nix/profiles/system")
-        && let Some(name) = target.file_name().and_then(|n| n.to_str())
-        && let Some(num) = name.split('-').nth(1)
-        && !num.is_empty()
-        && num.chars().all(|c| c.is_ascii_digit())
+    if let Ok(target) = fs::read_link(SYSTEM_PROFILE)
+        && let Some(number) = generation_number(&target, "system")
     {
-        return num.to_string();
+        return number.to_string();
     }
     "N/A".to_string()
 }
 
-/// Rebuilds and activates the NixOS configuration.
-pub fn nixos_rebuild_switch(flake_target: &str, dir: &Path) -> Result<()> {
-    let needs_sudo = crate::actions::libc_getuid() != 0;
-    let mut cmd = make_cmd("nixos-rebuild", dir, needs_sudo);
-    cmd.args(["switch", "--flake", flake_target]);
+/// How a freshly built configuration is put into use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    /// Activate now and make it the boot default.
+    Switch,
+    /// Make it the boot default without activating.
+    Boot,
+    /// Activate now without touching the boot menu.
+    Test,
+}
 
-    let desc = if needs_sudo {
-        format!("sudo nixos-rebuild switch --flake {flake_target}")
-    } else {
-        format!("nixos-rebuild switch --flake {flake_target}")
+impl Activation {
+    pub const fn verb(self) -> &'static str {
+        match self {
+            Self::Switch => "switch",
+            Self::Boot => "boot",
+            Self::Test => "test",
+        }
+    }
+
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Switch => "activate now and on boot",
+            Self::Boot => "use on next boot",
+            Self::Test => "activate until reboot",
+        }
+    }
+}
+
+/// The profile holding generations of a target kind.
+pub fn profile_path(kind: TargetKind) -> Option<PathBuf> {
+    match kind {
+        TargetKind::Nixos => Some(PathBuf::from(SYSTEM_PROFILE)),
+        TargetKind::Home => {
+            let state = std::env::var_os("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state"))
+                });
+            let candidates = [
+                state.map(|s| s.join("nix/profiles/home-manager")),
+                whoami::fallible::username().ok().map(|user| {
+                    PathBuf::from(format!(
+                        "/nix/var/nix/profiles/per-user/{user}/home-manager"
+                    ))
+                }),
+            ];
+            let mut candidates = candidates.into_iter().flatten();
+            let first = candidates.next();
+            candidates
+                .find(|path| path.symlink_metadata().is_ok())
+                .or(first)
+        }
+    }
+}
+
+/// The closure currently in use for a target kind, if any.
+pub fn current_closure(kind: TargetKind) -> Option<PathBuf> {
+    match kind {
+        TargetKind::Nixos => fs::canonicalize("/run/current-system").ok(),
+        TargetKind::Home => profile_path(kind).and_then(|p| fs::canonicalize(p).ok()),
+    }
+}
+
+/// Whether `nom` should render build output: configured on and installed.
+pub fn nom_program(enabled: bool) -> Option<PathBuf> {
+    enabled.then(|| find_program("nom").ok()).flatten()
+}
+
+/// Build a target with a single `nix build` and return the resulting store path.
+///
+/// With `rev`, the configuration is built from that commit; the working tree is untouched.
+pub fn build(
+    ctx: &FlakeContext,
+    target: &Target,
+    rev: Option<&str>,
+    nom: Option<&Path>,
+) -> Result<PathBuf> {
+    let installable = ctx.installable(target, rev);
+    let mut cmd = make_cmd("nix", &ctx.flake_dir, ctx.needs_sudo);
+    cmd.args(NIX_FEATURES)
+        .args(["build", &installable, "--no-link", "--print-out-paths"]);
+    if nom.is_some() {
+        cmd.args(["--log-format", "internal-json", "-v"]);
+    }
+    let description = format!(
+        "{}nix build {installable}{}",
+        sudo_prefix(ctx.needs_sudo),
+        if nom.is_some() { " |& nom --json" } else { "" }
+    );
+    let title = match rev {
+        Some(rev) => format!("BUILDING {} AT {}", target.display(), short(rev)),
+        None => format!("BUILDING {}", target.display()),
     };
 
-    let status = run_visible("REBUILDING & ACTIVATING SYSTEM", &desc, &mut cmd)
-        .context("Failed to execute nixos-rebuild switch")?;
-
-    if status.success() {
-        Ok(())
+    let _suspender = TerminalSuspender::suspend()?;
+    crate::term::header(&title, &description);
+    cmd.stdin(Stdio::inherit()).stdout(Stdio::piped());
+    cmd.stderr(if nom.is_some() {
+        Stdio::piped()
     } else {
-        anyhow::bail!("nixos-rebuild switch exited with status: {status}");
+        Stdio::inherit()
+    });
+    let mut child = cmd.spawn().context("Failed to start nix build")?;
+    let mut monitor = match (nom, child.stderr.take()) {
+        (Some(nom), Some(stderr)) => Some(
+            Command::new(nom)
+                .arg("--json")
+                .stdin(Stdio::from(stderr))
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .context("Failed to start nom")?,
+        ),
+        _ => None,
+    };
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        out.read_to_string(&mut stdout)
+            .context("Cannot read the build result")?;
     }
+    let status = child.wait().context("Failed to wait for nix build")?;
+    if let Some(monitor) = monitor.as_mut() {
+        // nom only renders output; the build status is what matters.
+        let _ = monitor.wait();
+    }
+    if !status.success() {
+        bail!("nix build of {} failed ({status})", target.display());
+    }
+    let path = stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|line| line.starts_with("/nix/store/"))
+        .context("nix build printed no store path")?;
+    Ok(PathBuf::from(path))
+}
+
+fn short(rev: &str) -> String {
+    rev.chars().take(7).collect()
+}
+
+/// Whether this nixos-rebuild can activate a pre-built closure (`--store-path`).
+fn supports_store_path() -> bool {
+    run_silent(Command::new("nixos-rebuild").arg("--help"))
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("--store-path"))
+}
+
+/// Put a built closure into use.
+pub fn activate(ctx: &FlakeContext, target: &Target, path: &Path, mode: Activation) -> Result<()> {
+    match target.kind {
+        TargetKind::Nixos => activate_nixos(ctx, path, mode),
+        TargetKind::Home => {
+            if mode != Activation::Switch {
+                bail!("Home Manager configurations can only be switched");
+            }
+            let script = path.join("activate");
+            let mut cmd = Command::new(&script);
+            cmd.current_dir(&ctx.flake_dir);
+            run_checked(
+                &format!("ACTIVATING {}", target.display()),
+                &script.display().to_string(),
+                &mut cmd,
+            )
+        }
+    }
+}
+
+fn activate_nixos(ctx: &FlakeContext, path: &Path, mode: Activation) -> Result<()> {
+    let elevate = !crate::actions::is_root();
+    let mut cmd = make_cmd("nixos-rebuild", &ctx.flake_dir, elevate);
+    cmd.arg(mode.verb());
+    let shown_path = path.display().to_string();
+    let source = if supports_store_path() {
+        cmd.args(["--store-path", &shown_path]);
+        format!("--store-path {shown_path}")
+    } else {
+        // Older nixos-rebuild re-evaluates; the build is already in the store.
+        let target = ctx.flake_target();
+        cmd.args(["--flake", &target]);
+        format!("--flake {target}")
+    };
+    let title = match mode {
+        Activation::Switch => "SWITCHING SYSTEM",
+        Activation::Boot => "SETTING BOOT DEFAULT",
+        Activation::Test => "TEST-ACTIVATING SYSTEM",
+    };
+    run_checked(
+        title,
+        &format!(
+            "{}nixos-rebuild {} {source}",
+            sudo_prefix(elevate),
+            mode.verb()
+        ),
+        &mut cmd,
+    )
+}
+
+/// Update all inputs, or only the named ones.
+pub fn flake_update(ctx: &FlakeContext, inputs: &[String]) -> Result<()> {
+    let mut cmd = make_cmd("nix", &ctx.flake_dir, ctx.needs_sudo);
+    cmd.args(NIX_FEATURES).args(["flake", "update"]);
+    if !inputs.is_empty() {
+        cmd.arg("--").args(inputs);
+    }
+    let description = format!(
+        "{}nix flake update{}{}",
+        sudo_prefix(ctx.needs_sudo),
+        if inputs.is_empty() { "" } else { " " },
+        inputs.join(" ")
+    );
+    run_checked("UPDATING FLAKE INPUTS", &description, &mut cmd)
+}
+
+/// One entry of a profile, e.g. `/nix/var/nix/profiles/system-412-link`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generation {
+    pub number: u64,
+    pub link: PathBuf,
+    pub store_path: PathBuf,
+    pub created: Option<i64>,
+    pub current: bool,
+    pub booted: bool,
+    pub version: Option<String>,
+    pub kernel: Option<String>,
+}
+
+fn generation_number(link_name: &Path, profile_name: &str) -> Option<u64> {
+    let name = link_name.file_name()?.to_str()?;
+    name.strip_prefix(profile_name)?
+        .strip_prefix('-')?
+        .strip_suffix("-link")?
+        .parse()
+        .ok()
+}
+
+/// List the generations of a profile, newest first.
+pub fn list_generations(profile: &Path) -> Result<Vec<Generation>> {
+    let (Some(dir), Some(profile_name)) = (
+        profile.parent(),
+        profile.file_name().and_then(|n| n.to_str()),
+    ) else {
+        bail!("Invalid profile path {}", profile.display());
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("Cannot read {}", dir.display())),
+    };
+    let current_link = fs::read_link(profile).ok();
+    let current_number = current_link
+        .as_deref()
+        .and_then(|link| generation_number(link, profile_name));
+    let booted = fs::canonicalize("/run/booted-system").ok();
+
+    let mut generations = Vec::new();
+    for entry in entries {
+        let entry = entry.context("Cannot read profile entry")?;
+        let link = entry.path();
+        let Some(number) = generation_number(&link, profile_name) else {
+            continue;
+        };
+        let Ok(store_path) = fs::read_link(&link) else {
+            continue;
+        };
+        let created = link
+            .symlink_metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(crate::timefmt::unix);
+        let version = fs::read_to_string(store_path.join("nixos-version"))
+            .ok()
+            .map(|v| v.trim().to_string());
+        let kernel = fs::read_link(store_path.join("kernel")).ok().and_then(|k| {
+            k.parent()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.split_once('-'))
+                .map(|(_, rest)| rest.to_string())
+        });
+        generations.push(Generation {
+            booted: booted.as_deref() == Some(store_path.as_path()),
+            current: current_number == Some(number),
+            number,
+            link,
+            store_path,
+            created,
+            version,
+            kernel,
+        });
+    }
+    generations.sort_by_key(|g| std::cmp::Reverse(g.number));
+    Ok(generations)
+}
+
+/// What a cleanup will remove.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanPlan {
+    pub system: Vec<Generation>,
+    pub home: Vec<Generation>,
+    /// Out-links such as `~/project/result` that keep store paths alive.
+    pub gcroots: Vec<PathBuf>,
+    pub optimise: bool,
+}
+
+impl CleanPlan {
+    pub fn is_empty(&self) -> bool {
+        self.system.is_empty() && self.home.is_empty() && self.gcroots.is_empty()
+    }
+
+    pub fn summary(&self) -> Vec<String> {
+        let list = |generations: &[Generation]| {
+            generations
+                .iter()
+                .map(|g| g.number.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut lines = Vec::new();
+        if !self.system.is_empty() {
+            lines.push(format!(
+                "System generations to delete ({}): {}",
+                self.system.len(),
+                list(&self.system)
+            ));
+        }
+        if !self.home.is_empty() {
+            lines.push(format!(
+                "Home Manager generations to delete ({}): {}",
+                self.home.len(),
+                list(&self.home)
+            ));
+        }
+        for root in &self.gcroots {
+            lines.push(format!("GC root to remove: {}", root.display()));
+        }
+        lines.push("Then: collect garbage (nix store gc)".to_string());
+        if !self.system.is_empty() {
+            lines.push("Then: refresh boot menu entries".to_string());
+        }
+        if self.optimise {
+            lines.push("Then: deduplicate the store (nix store optimise)".to_string());
+        }
+        lines
+    }
+}
+
+/// Generations beyond the newest `keep`, older than `keep_since` seconds, never the current one.
+pub fn select_old_generations(
+    generations: &[Generation],
+    keep: usize,
+    keep_since: Option<i64>,
+    now: i64,
+) -> Vec<Generation> {
+    generations
+        .iter()
+        .enumerate()
+        .filter(|(index, generation)| {
+            let recent = keep_since.is_some_and(|age| {
+                generation
+                    .created
+                    .is_some_and(|created| now.saturating_sub(created) < age)
+            });
+            *index >= keep && !generation.current && !generation.booted && !recent
+        })
+        .map(|(_, generation)| generation.clone())
+        .collect()
+}
+
+/// User-owned `result` out-links and direnv roots registered as GC roots.
+pub fn stale_gcroots() -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let uid = crate::actions::libc_getuid();
+    let Ok(entries) = fs::read_dir("/nix/var/nix/gcroots/auto") else {
+        return Vec::new();
+    };
+    let mut roots: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| fs::read_link(entry.path()).ok())
+        .filter(|root| {
+            let named_result = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "result" || n.starts_with("result-"));
+            let direnv = root.components().any(|c| c.as_os_str() == ".direnv");
+            root.starts_with(&home)
+                && (named_result || direnv)
+                && root
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_symlink() && meta.uid() == uid)
+        })
+        .collect();
+    roots.sort();
+    roots
+}
+
+/// Build a cleanup plan from retention settings.
+pub fn plan_clean(
+    keep: usize,
+    keep_since: Option<i64>,
+    include_home: bool,
+    include_gcroots: bool,
+    optimise: bool,
+) -> Result<CleanPlan> {
+    let now = crate::timefmt::now();
+    let system = select_old_generations(
+        &list_generations(Path::new(SYSTEM_PROFILE))?,
+        keep,
+        keep_since,
+        now,
+    );
+    let home = match profile_path(TargetKind::Home) {
+        Some(profile) if include_home => {
+            select_old_generations(&list_generations(&profile)?, keep, keep_since, now)
+        }
+        _ => Vec::new(),
+    };
+    Ok(CleanPlan {
+        system,
+        home,
+        gcroots: if include_gcroots {
+            stale_gcroots()
+        } else {
+            Vec::new()
+        },
+        optimise,
+    })
+}
+
+/// Execute a cleanup plan: drop profile links, collect garbage, refresh the boot menu.
+pub fn execute_clean(plan: &CleanPlan) -> Result<()> {
+    let elevate = !crate::actions::is_root();
+    let root = Path::new("/");
+    if !plan.system.is_empty() {
+        let mut cmd = make_cmd("rm", root, elevate);
+        cmd.arg("--").args(plan.system.iter().map(|g| &g.link));
+        run_checked(
+            "DELETING SYSTEM GENERATIONS",
+            &format!(
+                "{}rm {} generation link(s)",
+                sudo_prefix(elevate),
+                plan.system.len()
+            ),
+            &mut cmd,
+        )?;
+    }
+    for generation in &plan.home {
+        fs::remove_file(&generation.link)
+            .with_context(|| format!("Cannot remove {}", generation.link.display()))?;
+    }
+    for gcroot in &plan.gcroots {
+        fs::remove_file(gcroot).with_context(|| format!("Cannot remove {}", gcroot.display()))?;
+    }
+
+    let mut gc = make_cmd("nix", root, elevate);
+    gc.args(NIX_FEATURES).args(["store", "gc"]);
+    run_checked(
+        "COLLECTING GARBAGE",
+        &format!("{}nix store gc", sudo_prefix(elevate)),
+        &mut gc,
+    )?;
+
+    if !plan.system.is_empty() {
+        // Boot entries of deleted generations would point at collected paths.
+        let switch = Path::new("/run/current-system/bin/switch-to-configuration");
+        let mut boot = make_cmd(&switch.display().to_string(), root, elevate);
+        boot.arg("boot");
+        run_checked(
+            "REFRESHING BOOT MENU",
+            &format!("{}{} boot", sudo_prefix(elevate), switch.display()),
+            &mut boot,
+        )?;
+    }
+
+    if plan.optimise {
+        let mut optimise = make_cmd("nix", root, elevate);
+        optimise.args(NIX_FEATURES).args(["store", "optimise"]);
+        run_checked(
+            "DEDUPLICATING STORE",
+            &format!("{}nix store optimise", sudo_prefix(elevate)),
+            &mut optimise,
+        )?;
+    }
+    Ok(())
+}
+
+/// One package found by `nix search`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    pub attr: String,
+    pub version: String,
+    pub description: String,
+}
+
+/// Nixpkgs as locked by the flake, so results match what a rebuild would install.
+pub fn nixpkgs_reference(ctx: &FlakeContext) -> String {
+    let lock = crate::actions::lock::read_lock(&ctx.flake_dir).unwrap_or_default();
+    let input = lock.get("nixpkgs").or_else(|| {
+        lock.iter()
+            .find(|(name, _)| name.starts_with("nixpkgs"))
+            .map(|(_, i)| i)
+    });
+    match input {
+        Some(input) if input.kind == "github" => match (&input.owner, &input.repo, &input.rev) {
+            (Some(owner), Some(repo), Some(rev)) => format!("github:{owner}/{repo}/{rev}"),
+            _ => "nixpkgs".to_string(),
+        },
+        Some(input) if input.kind == "tarball" => match (&input.url, &input.nar_hash) {
+            (Some(url), Some(hash)) => format!("{url}?narHash={hash}"),
+            _ => "nixpkgs".to_string(),
+        },
+        _ => "nixpkgs".to_string(),
+    }
+}
+
+pub fn parse_search(json: &str) -> Result<Vec<SearchHit>> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).context("nix search returned invalid JSON")?;
+    let mut hits: Vec<SearchHit> = value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(attr, info)| {
+            let field = |key: &str| {
+                info.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            // legacyPackages.<system>.<attr> → <attr>
+            let short = attr.splitn(3, '.').nth(2).unwrap_or(attr).to_string();
+            SearchHit {
+                attr: short,
+                version: field("version"),
+                description: field("description"),
+            }
+        })
+        .collect();
+    hits.sort_by(|a, b| a.attr.cmp(&b.attr));
+    Ok(hits)
+}
+
+/// Search the flake's nixpkgs for packages matching all query words.
+pub fn search(ctx: &FlakeContext, query: &str) -> Result<Vec<SearchHit>> {
+    let reference = nixpkgs_reference(ctx);
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    if terms.is_empty() {
+        bail!("Enter a package name to search for");
+    }
+    let _suspender = TerminalSuspender::suspend()?;
+    crate::term::header(
+        "SEARCHING NIXPKGS",
+        &format!("nix search {reference} {} --json", terms.join(" ")),
+    );
+    let output = Command::new("nix")
+        .args(NIX_FEATURES)
+        .args(["search", &reference])
+        .args(&terms)
+        .arg("--json")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .output()
+        .context("Failed to run nix search")?;
+    // `nix search` exits 1 when nothing matches.
+    if !output.status.success() && output.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Vec::new());
+    }
+    parse_search(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Type of difference in closure packages.
@@ -240,10 +797,21 @@ pub fn parse_pkg_name_and_version(pkg_str: &str) -> (String, Option<String>) {
 
 /// Discovers packages rebuilt in system-path (`sw/bin`, `sw/sbin`) that `nix store diff-closures`
 /// may have omitted because their version did not change and size delta was under 8 KiB.
+#[cfg(test)]
 pub fn find_rebuilt_system_packages(
     before: &Path,
     after: &Path,
     existing_items: &[ClosureDiffItem],
+) -> Result<Vec<ClosureDiffItem>> {
+    find_rebuilt_packages(before, after, existing_items, &["sw/bin", "sw/sbin"])
+}
+
+/// Like [`find_rebuilt_system_packages`] for any profile layout, e.g. `home-path/bin`.
+pub fn find_rebuilt_packages(
+    before: &Path,
+    after: &Path,
+    existing_items: &[ClosureDiffItem],
+    executable_dirs: &[&str],
 ) -> Result<Vec<ClosureDiffItem>> {
     let mut rebuilts = Vec::new();
     let mut seen_packages: std::collections::HashSet<String> = existing_items
@@ -251,9 +819,9 @@ pub fn find_rebuilt_system_packages(
         .map(|item| item.package.to_lowercase())
         .collect();
 
-    for sub in &["bin", "sbin"] {
-        let dir_before = before.join("sw").join(sub);
-        let dir_after = after.join("sw").join(sub);
+    for sub in executable_dirs {
+        let dir_before = before.join(sub);
+        let dir_after = after.join(sub);
 
         // System profiles need not expose both bin and sbin.
         let entries = match fs::read_dir(&dir_after) {
@@ -320,9 +888,19 @@ fn rebuilt_item(
 }
 
 /// Computes closure diff between two system closures (or paths).
+#[cfg(test)]
 pub fn get_closure_diff_between(
     before_closure: &Path,
     after_closure: &Path,
+) -> Result<SystemClosureDiff> {
+    closure_diff(before_closure, after_closure, TargetKind::Nixos)
+}
+
+/// Package-level difference between two closures of the given kind.
+pub fn closure_diff(
+    before_closure: &Path,
+    after_closure: &Path,
+    kind: TargetKind,
 ) -> Result<SystemClosureDiff> {
     let before_closure =
         fs::canonicalize(before_closure).context("Cannot resolve previous closure")?;
@@ -337,247 +915,17 @@ pub fn get_closure_diff_between(
     }
 
     let mut items = diff_closures(&before_closure, &after_closure)?;
-    let rebuilts = find_rebuilt_system_packages(&before_closure, &after_closure, &items)?;
+    let executable_dirs: &[&str] = match kind {
+        TargetKind::Nixos => &["sw/bin", "sw/sbin"],
+        TargetKind::Home => &["home-path/bin"],
+    };
+    let rebuilts = find_rebuilt_packages(&before_closure, &after_closure, &items, executable_dirs)?;
     items.extend(rebuilts);
 
     Ok(SystemClosureDiff {
         items,
         is_identical_closure: false,
     })
-}
-
-/// Runs a test build of the NixOS configuration (builds without activating).
-pub fn nixos_rebuild_build(flake_target: &str, dir: &Path, needs_sudo: bool) -> Result<()> {
-    let mut cmd = make_cmd("nixos-rebuild", dir, needs_sudo);
-    cmd.args(["build", "--no-link", "--flake", flake_target]);
-
-    let prefix = if needs_sudo { "sudo " } else { "" };
-    let status = run_visible(
-        "TEST BUILDING CONFIGURATION",
-        &format!("{prefix}nixos-rebuild build --no-link --flake {flake_target}"),
-        &mut cmd,
-    )
-    .context("Failed to execute nixos-rebuild build")?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        anyhow::bail!("nixos-rebuild build exited with status: {status}");
-    }
-}
-
-/// Fetches the output of nixos-rebuild list-generations (read-only, no sudo).
-pub fn nixos_list_generations(dir: &Path) -> Result<String> {
-    let mut cmd = Command::new("nixos-rebuild");
-    cmd.args(["list-generations"]).current_dir(dir);
-
-    let output =
-        run_silent(&mut cmd).context("Failed to execute nixos-rebuild list-generations")?;
-
-    if !output.status.success() {
-        anyhow::bail!(
-            "nixos-rebuild list-generations exited with status: {}",
-            output.status
-        );
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-/// Represents an individual input defined in flake.lock or flake.nix.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlakeInput {
-    pub name: String,
-    pub details: String,
-}
-
-/// Discovers top-level inputs from `flake.lock` (or fallback `flake.nix`).
-pub fn get_flake_inputs(dir: &Path) -> Result<Vec<FlakeInput>> {
-    let lock_path = dir.join("flake.lock");
-    if lock_path.exists() {
-        let content = fs::read_to_string(&lock_path)
-            .with_context(|| format!("Failed to read {}", lock_path.display()))?;
-        let v: serde_json::Value =
-            serde_json::from_str(&content).with_context(|| "Failed to parse flake.lock as JSON")?;
-
-        let root_name = v.get("root").and_then(|r| r.as_str()).unwrap_or("root");
-        if let Some(root_inputs) = v
-            .get("nodes")
-            .and_then(|n| n.get(root_name))
-            .and_then(|r| r.get("inputs"))
-            .and_then(|i| i.as_object())
-        {
-            let mut inputs = Vec::new();
-            for (name, node_target) in root_inputs {
-                let mut details = String::new();
-                if let Some(target_key) = node_target.as_str()
-                    && let Some(node) = v.get("nodes").and_then(|n| n.get(target_key))
-                {
-                    if let Some(locked) = node.get("locked") {
-                        let typ = locked.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                        let owner = locked.get("owner").and_then(|o| o.as_str());
-                        let repo = locked.get("repo").and_then(|r| r.as_str());
-                        let rev = locked.get("rev").and_then(|r| r.as_str());
-
-                        if let (Some(o), Some(r)) = (owner, repo) {
-                            if let Some(rev) = rev {
-                                let short_rev: String = rev.chars().take(7).collect();
-                                details = format!("{o}/{r}@{short_rev}");
-                            } else {
-                                details = format!("{o}/{r}");
-                            }
-                        } else if let Some(url) = locked.get("url").and_then(|u| u.as_str()) {
-                            details = url.to_string();
-                        } else if let Some(path) = locked.get("path").and_then(|p| p.as_str()) {
-                            details = format!("path:{path}");
-                        } else if !typ.is_empty() {
-                            details = typ.to_string();
-                        }
-                    } else if let Some(original) = node.get("original") {
-                        if let (Some(o), Some(r)) = (
-                            original.get("owner").and_then(|o| o.as_str()),
-                            original.get("repo").and_then(|r| r.as_str()),
-                        ) {
-                            details = format!("{o}/{r}");
-                        } else if let Some(url) = original.get("url").and_then(|u| u.as_str()) {
-                            details = url.to_string();
-                        } else if let Some(id) = original.get("id").and_then(|i| i.as_str()) {
-                            details = id.to_string();
-                        } else if let Some(path) = original.get("path").and_then(|p| p.as_str()) {
-                            details = format!("path:{path}");
-                        }
-                    }
-                } else if let Some(arr) = node_target.as_array() {
-                    let path = arr
-                        .iter()
-                        .filter_map(|s| s.as_str())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    details = format!("follows {path}");
-                }
-
-                inputs.push(FlakeInput {
-                    name: name.clone(),
-                    details,
-                });
-            }
-            inputs.sort_by(|a, b| a.name.cmp(&b.name));
-            if !inputs.is_empty() {
-                return Ok(inputs);
-            }
-        }
-    }
-
-    // Fallback: parse flake.nix if flake.lock is missing or empty
-    let flake_nix_path = dir.join("flake.nix");
-    if flake_nix_path.exists() {
-        let content =
-            fs::read_to_string(&flake_nix_path).context("Cannot read flake.nix inputs")?;
-        let mut names = crate::actions::parse_nix_attribute_names(&content, "inputs")?;
-        if !names.is_empty() {
-            names.sort();
-            return Ok(names
-                .into_iter()
-                .map(|name| FlakeInput {
-                    name,
-                    details: "from flake.nix".to_string(),
-                })
-                .collect());
-        }
-    }
-
-    anyhow::bail!("No inputs found in flake.lock or flake.nix")
-}
-
-/// Updates the flake lockfile (all inputs).
-pub fn nix_flake_update(dir: &Path, needs_sudo: bool) -> Result<()> {
-    let mut cmd = make_cmd("nix", dir, needs_sudo);
-    cmd.args(["flake", "update"]);
-
-    let prefix = if needs_sudo { "sudo " } else { "" };
-    let status = run_visible(
-        "UPDATING FLAKE LOCKFILE",
-        &format!("{prefix}nix flake update"),
-        &mut cmd,
-    )
-    .context("Failed to execute nix flake update")?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        anyhow::bail!("nix flake update exited with status: {status}");
-    }
-}
-
-/// Updates specific inputs of the flake lockfile.
-pub fn nix_flake_update_inputs(dir: &Path, needs_sudo: bool, inputs: &[String]) -> Result<()> {
-    if inputs.is_empty() {
-        return nix_flake_update(dir, needs_sudo);
-    }
-
-    let mut cmd = make_cmd("nix", dir, needs_sudo);
-    cmd.args(["flake", "update", "--"]);
-    for input in inputs {
-        cmd.arg(input);
-    }
-
-    let prefix = if needs_sudo { "sudo " } else { "" };
-    let inputs_str = inputs.join(" ");
-    let status = run_visible(
-        "UPDATING FLAKE INPUTS",
-        &format!("{prefix}nix flake update {inputs_str}"),
-        &mut cmd,
-    )
-    .context("Failed to execute nix flake update")?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        anyhow::bail!("nix flake update exited with status: {status}");
-    }
-}
-
-/// Executes store garbage collection and deduplication.
-/// `retention` (e.g. "14d") keeps recent generations; `None` deletes all but the current one.
-pub fn cleanup_nix_store(retention: Option<&str>) -> Result<()> {
-    let needs_sudo = crate::actions::libc_getuid() != 0;
-
-    let mut cmd1 = make_cmd("nix-collect-garbage", Path::new("."), needs_sudo);
-    let gc_args = match retention {
-        Some(age) => vec!["--delete-older-than", age],
-        None => vec!["-d"],
-    };
-    cmd1.args(&gc_args);
-    let prefix = if needs_sudo { "sudo " } else { "" };
-    let s1 = run_visible(
-        "COLLECTING OLD GENERATIONS & GARBAGE (1/2)",
-        &format!("{prefix}nix-collect-garbage {}", gc_args.join(" ")),
-        &mut cmd1,
-    )
-    .context("Failed to run nix-collect-garbage")?;
-
-    if !s1.success() {
-        anyhow::bail!("nix-collect-garbage exited with status: {s1}");
-    }
-
-    let mut cmd2 = make_cmd("nix-store", Path::new("."), needs_sudo);
-    cmd2.arg("--optimise");
-    let s2 = run_visible(
-        "OPTIMIZING NIX STORE (2/2)",
-        if needs_sudo {
-            "sudo nix-store --optimise"
-        } else {
-            "nix-store --optimise"
-        },
-        &mut cmd2,
-    )
-    .context("Failed to run nix-store --optimise")?;
-
-    if !s2.success() {
-        anyhow::bail!("nix-store --optimise exited with status: {s2}");
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -588,86 +936,6 @@ mod tests {
         let p1 = Path::new("/nonexistent/path/1");
         let p2 = Path::new("/nonexistent/path/2");
         assert!(get_closure_diff_between(p1, p2).is_err());
-    }
-
-    #[test]
-    fn test_get_flake_inputs_from_lock() {
-        let temp_dir = crate::test_support::TempDir::new();
-
-        let lock_content = r#"{
-  "nodes": {
-    "root": {
-      "inputs": {
-        "nixpkgs": "nixpkgs_node",
-        "home-manager": "hm_node",
-        "local-flake": "local_node",
-        "subinput": ["nixpkgs"]
-      }
-    },
-    "nixpkgs_node": {
-      "locked": {
-        "type": "github",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "abcdef1234567890"
-      }
-    },
-    "hm_node": {
-      "locked": {
-        "type": "github",
-        "owner": "nix-community",
-        "repo": "home-manager",
-        "rev": "1234567abcdef"
-      }
-    },
-    "local_node": {
-      "locked": {
-        "type": "path",
-        "path": "/etc/nixos/local"
-      }
-    }
-  },
-  "root": "root",
-  "version": 7
-}"#;
-
-        std::fs::write(temp_dir.join("flake.lock"), lock_content).unwrap();
-
-        let inputs = get_flake_inputs(&temp_dir).unwrap();
-        assert_eq!(inputs.len(), 4);
-
-        let names: Vec<String> = inputs.into_iter().map(|i| i.name).collect();
-        assert_eq!(
-            names,
-            vec!["home-manager", "local-flake", "nixpkgs", "subinput"]
-        );
-    }
-
-    #[test]
-    fn test_get_flake_inputs_fallback_to_nix() {
-        let temp_dir = crate::test_support::TempDir::new();
-
-        let flake_content = r#"
-{
-  description = "Test Flake";
-  inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
-    "rust-overlay".url = "github:oxalica/rust-overlay";
-    disko = {
-      url = "github:nix-community/disko";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-  };
-  outputs = { self, ... }: {};
-}
-"#;
-        std::fs::write(temp_dir.join("flake.nix"), flake_content).unwrap();
-
-        let inputs = get_flake_inputs(&temp_dir).unwrap();
-        assert_eq!(inputs.len(), 3);
-
-        let names: Vec<String> = inputs.into_iter().map(|i| i.name).collect();
-        assert_eq!(names, vec!["disko", "nixpkgs", "rust-overlay"]);
     }
 
     #[test]
@@ -843,17 +1111,71 @@ warning: some warning
     }
 
     #[test]
-    fn test_lockfile_root_identifier_must_be_respected() {
-        let temp_dir = crate::test_support::TempDir::new();
-        let lock_json = r#"{"version":7,"root":"project","nodes":{"project":{"inputs":{"nixpkgs":"nixpkgs"}},"nixpkgs":{"locked":{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"abcdef"}}}}"#;
-        std::fs::write(temp_dir.join("flake.lock"), lock_json).unwrap();
+    fn generations_are_listed_newest_first_with_current_marker() {
+        let dir = crate::test_support::TempDir::new();
+        for number in [1, 2, 10] {
+            let store = dir.join(format!("store-{number}"));
+            fs::create_dir_all(&store).unwrap();
+            fs::write(store.join("nixos-version"), format!("26.11.{number}\n")).unwrap();
+            std::os::unix::fs::symlink(&store, dir.join(format!("system-{number}-link"))).unwrap();
+        }
+        std::os::unix::fs::symlink("system-2-link", dir.join("system")).unwrap();
+        fs::write(dir.join("system-x-link"), "").unwrap();
+        let generations = list_generations(&dir.join("system")).unwrap();
+        let numbers: Vec<u64> = generations.iter().map(|g| g.number).collect();
+        assert_eq!(numbers, [10, 2, 1]);
+        assert!(generations[1].current && !generations[0].current);
+        assert_eq!(generations[0].version.as_deref(), Some("26.11.10"));
+    }
 
-        let result = get_flake_inputs(&temp_dir);
-        assert!(
-            result.is_ok(),
-            "valid renamed root was rejected: {result:?}"
+    #[test]
+    fn cleanup_keeps_newest_current_and_recent_generations() {
+        let generation = |number: u64, created: i64, current: bool| Generation {
+            number,
+            link: PathBuf::from(format!("system-{number}-link")),
+            store_path: PathBuf::new(),
+            created: Some(created),
+            current,
+            booted: false,
+            version: None,
+            kernel: None,
+        };
+        let now = 100 * 86_400;
+        let generations = [
+            generation(5, now - 86_400, false),
+            generation(4, now - 2 * 86_400, false),
+            generation(3, now - 30 * 86_400, true),
+            generation(2, now - 40 * 86_400, false),
+            generation(1, now - 50 * 86_400, false),
+        ];
+        let numbers = |selected: Vec<Generation>| -> Vec<u64> {
+            selected.into_iter().map(|g| g.number).collect()
+        };
+        assert_eq!(
+            numbers(select_old_generations(&generations, 1, None, now)),
+            [4, 2, 1]
         );
-        let inputs = result.unwrap();
-        assert_eq!(inputs.first().map(|i| i.name.as_str()), Some("nixpkgs"));
+        assert_eq!(
+            numbers(select_old_generations(
+                &generations,
+                1,
+                Some(7 * 86_400),
+                now
+            )),
+            [2, 1]
+        );
+        assert!(select_old_generations(&generations, 10, None, now).is_empty());
+    }
+
+    #[test]
+    fn search_results_use_short_attribute_names() {
+        let hits = parse_search(
+            r#"{"legacyPackages.x86_64-linux.htop":{"pname":"htop","version":"3.4.1","description":"process viewer"},
+                "legacyPackages.x86_64-linux.btop":{"pname":"btop","version":"1.4","description":""}}"#,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].attr, "btop");
+        assert_eq!(hits[1].version, "3.4.1");
     }
 }
