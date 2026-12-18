@@ -1,14 +1,17 @@
-//! Rendering. Three columns — sections, items, details — between a status line
-//! and an action bar. Colors come from the terminal's own palette only.
+//! Rendering. A status line and tabs on top, a list and its details below,
+//! key hints at the bottom. Colors come from the terminal's own palette only.
 pub mod detail;
 pub mod modal;
 
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{
+        Block, Borders, Clear, HighlightSpacing, List, ListItem, ListState, Padding, Paragraph,
+        Wrap,
+    },
 };
 use std::sync::OnceLock;
 
@@ -72,10 +75,6 @@ pub mod style {
         Style::new().add_modifier(Modifier::REVERSED)
     }
 
-    pub fn border(active: bool) -> Style {
-        if active { accent() } else { muted() }
-    }
-
     /// Key label in the action bar.
     pub fn chip() -> Style {
         Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
@@ -99,42 +98,28 @@ pub fn centered(width: u16, height: u16, area: Rect) -> Rect {
     }
 }
 
-pub fn block(title: &str, active: bool) -> Block<'static> {
-    let title_style = if active {
-        style::accent().add_modifier(Modifier::BOLD)
-    } else {
-        style::bold()
-    };
-    Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(style::border(active))
-        .title(Span::styled(format!(" {title} "), title_style))
-}
-
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     frame.render_widget(Clear, area);
-    let [header, body, footer] = Layout::vertical([
+    let [header, tabs, rule, _, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Fill(1),
         Constraint::Length(1),
     ])
     .areas(area);
     draw_header(frame, header, app);
+    draw_tabs(frame, tabs, rule, app);
 
     // Cards carry sentences; the other lists are short names.
     let list_width = match app.section {
-        Section::Home => (body.width / 2).clamp(28, 64),
-        _ => (body.width / 3).clamp(24, 48),
+        Section::Home => (body.width / 2).clamp(30, 64),
+        _ => (body.width * 2 / 5).clamp(28, 56),
     };
-    let [sections, items, details] = Layout::horizontal([
-        Constraint::Length(20),
-        Constraint::Length(list_width),
-        Constraint::Fill(1),
-    ])
-    .areas(body);
-    draw_sections(frame, sections, app);
+    let [items, details] =
+        Layout::horizontal([Constraint::Length(list_width), Constraint::Fill(1)]).areas(body);
     draw_items(frame, items, app);
     draw_detail(frame, details, app);
     draw_actions(frame, footer, app);
@@ -145,115 +130,107 @@ pub fn draw(frame: &mut Frame, app: &App) {
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
-    let mut spans = vec![
-        Span::styled(" ❄ flaker ", style::chip().patch(style::accent())),
-        Span::raw(" "),
+    let separator = || Span::styled(" · ", style::muted());
+    let mut left = vec![
+        Span::styled("  ❄ flaker", style::accent().add_modifier(Modifier::BOLD)),
+        Span::raw("   "),
         Span::styled(app.info.host.clone(), style::bold()),
     ];
     if app.targets.len() > 1 || app.ctx.target.kind == crate::actions::TargetKind::Home {
-        spans.push(Span::styled(
+        left.push(Span::styled(
             format!(" ({})", app.ctx.target.display()),
             style::muted(),
         ));
     }
-    let separator = || Span::styled("  ·  ", style::muted());
     if app.ctx.target.kind == crate::actions::TargetKind::Nixos {
-        spans.push(separator());
-        spans.push(Span::raw(format!(
-            "gen {}",
-            crate::actions::nix::get_system_generation()
-        )));
         if let Some(version) = &app.info.nixos_version {
-            spans.push(separator());
             // 26.11.20261217.d33083e → NixOS 26.11
             let release: Vec<&str> = version.split('.').take(2).collect();
-            spans.push(Span::styled(
+            left.push(separator());
+            left.push(Span::styled(
                 format!("NixOS {}", release.join(".")),
                 style::muted(),
             ));
         }
+        left.push(separator());
+        left.push(Span::styled(
+            format!(
+                "generation {}",
+                crate::actions::nix::get_system_generation()
+            ),
+            style::muted(),
+        ));
     }
+
+    let mut right = vec![Span::styled(app.ctx.flake_ref.clone(), style::muted())];
     if let Some(repo) = &app.repo {
-        spans.push(separator());
-        spans.push(Span::styled(
-            format!(" {}", repo.branch.as_deref().unwrap_or("detached")),
+        right.push(Span::raw("  "));
+        right.push(Span::styled(
+            repo.branch.as_deref().unwrap_or("detached").to_string(),
             style::special(),
         ));
         if repo.ahead > 0 {
-            spans.push(Span::styled(format!(" ↑{}", repo.ahead), style::good()));
+            right.push(Span::styled(format!(" ↑{}", repo.ahead), style::good()));
         }
         if repo.behind > 0 {
-            spans.push(Span::styled(format!(" ↓{}", repo.behind), style::warn()));
+            right.push(Span::styled(format!(" ↓{}", repo.behind), style::warn()));
         }
         if repo.is_dirty() {
-            spans.push(Span::styled(
-                format!("  ● {} changed", repo.changes.len()),
+            right.push(Span::styled(
+                format!(" ● {} changed", repo.changes.len()),
                 style::warn(),
             ));
         } else {
-            spans.push(Span::styled("  ✓ clean", style::good()));
+            right.push(Span::styled(" ✓", style::good()));
         }
+    }
+    right.push(Span::raw("  "));
+
+    let width = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
+    let free = usize::from(area.width).saturating_sub(width(&left));
+    let mut spans = left;
+    if width(&right) < free {
+        spans.push(Span::raw(" ".repeat(free.saturating_sub(width(&right)))));
+        spans.extend(right);
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_sections(frame: &mut Frame, area: Rect, app: &App) {
-    let sections = app.sections();
-    let block = Block::default()
-        .borders(Borders::RIGHT)
-        .border_style(style::muted());
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let mut lines = vec![Line::raw("")];
-    for (index, section) in Section::ALL.iter().enumerate() {
-        if !sections.contains(section) {
-            continue;
+/// Tabs across the top; a rule beneath underlines the active one.
+fn draw_tabs(frame: &mut Frame, area: Rect, rule: Rect, app: &App) {
+    let mut tabs = vec![Span::raw("  ")];
+    let mut underline = vec![Span::styled("──", style::muted())];
+    for section in app.sections() {
+        let active = section == app.section;
+        let count = match section {
+            Section::Home => 0,
+            other => app.item_count(other),
+        };
+        let mut label = format!(" {} ", section.title());
+        if count > 0 {
+            label = format!(" {} {count} ", section.title());
         }
-        let active = *section == app.section;
-        let count = app.item_count(*section);
-        let marker = if active {
-            Span::styled("▌", style::accent())
+        let label_width = label.chars().count();
+        if active {
+            tabs.push(Span::styled(
+                label,
+                style::accent().add_modifier(Modifier::BOLD),
+            ));
+            underline.push(Span::styled("━".repeat(label_width), style::accent()));
         } else {
-            Span::raw(" ")
-        };
-        let name_style = if active {
-            style::accent().add_modifier(Modifier::BOLD)
-        } else {
-            Style::new()
-        };
-        let label = format!(" {} {}", index.saturating_add(1), section.title());
-        let width = usize::from(inner.width);
-        let count_text = if count > 0 {
-            count.to_string()
-        } else {
-            String::new()
-        };
-        let padding = width
-            .saturating_sub(label.chars().count())
-            .saturating_sub(count_text.len())
-            .saturating_sub(2);
-        lines.push(Line::from(vec![
-            marker,
-            Span::styled(label, name_style),
-            Span::raw(" ".repeat(padding)),
-            Span::styled(count_text, style::muted()),
-        ]));
+            tabs.push(Span::styled(label, style::muted()));
+            underline.push(Span::styled("─".repeat(label_width), style::muted()));
+        }
+        tabs.push(Span::raw("  "));
+        underline.push(Span::styled("──", style::muted()));
     }
-    lines.push(Line::raw(""));
-    let path = app.ctx.flake_ref.clone();
-    let shown: String = if path.chars().count() > usize::from(inner.width).saturating_sub(2) {
-        let keep = usize::from(inner.width).saturating_sub(3);
-        let skip = path.chars().count().saturating_sub(keep);
-        format!("…{}", path.chars().skip(skip).collect::<String>())
-    } else {
-        path
-    };
-    lines.push(Line::styled(format!("  {shown}"), style::muted()));
-    if app.info.nom {
-        lines.push(Line::styled("  nom ✓", style::muted()));
-    }
-    frame.render_widget(Paragraph::new(lines), inner);
+    let used: usize = underline.iter().map(Span::width).sum();
+    underline.push(Span::styled(
+        "─".repeat(usize::from(rule.width).saturating_sub(used)),
+        style::muted(),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(tabs)), area);
+    frame.render_widget(Paragraph::new(Line::from(underline)), rule);
 }
 
 fn item_lines(app: &App) -> Vec<ListItem<'static>> {
@@ -279,22 +256,9 @@ fn item_lines(app: &App) -> Vec<ListItem<'static>> {
                 ])
             })
             .collect(),
-        Section::Software => app
-            .packages
-            .iter()
-            .map(|package| {
-                let mut spans = vec![
-                    Span::raw(format!(" {}", package.name)),
-                    Span::styled(
-                        format!(" {}", package.version.clone().unwrap_or_default()),
-                        style::muted(),
-                    ),
-                ];
-                if package.origin == crate::dashboard::Origin::Home {
-                    spans.push(Span::styled("  home", style::special()));
-                }
-                ListItem::new(Line::from(spans))
-            })
+        Section::Software => software_rows(app)
+            .into_iter()
+            .map(|(_, item)| item)
             .collect(),
         Section::Updates => app
             .inputs
@@ -377,28 +341,88 @@ fn item_lines(app: &App) -> Vec<ListItem<'static>> {
     }
 }
 
+/// Software rows: a heading per kind, then its packages. The index is the
+/// package's position in `app.packages`, none for headings.
+fn software_rows(app: &App) -> Vec<(Option<usize>, ListItem<'static>)> {
+    let mut rows = Vec::new();
+    let mut current = None;
+    for (index, package) in app.packages.iter().enumerate() {
+        if current != Some(package.kind) {
+            current = Some(package.kind);
+            let count = app
+                .packages
+                .iter()
+                .filter(|p| p.kind == package.kind)
+                .count();
+            if !rows.is_empty() {
+                rows.push((None, ListItem::new(Line::raw(""))));
+            }
+            rows.push((
+                None,
+                ListItem::new(Line::from(vec![
+                    Span::styled(package.kind.title().to_string(), style::bold()),
+                    Span::styled(format!("  {count}"), style::muted()),
+                ])),
+            ));
+        }
+        let mut spans = vec![
+            Span::raw(package.label().to_string()),
+            Span::styled(
+                format!(" {}", package.version.clone().unwrap_or_default()),
+                style::muted(),
+            ),
+        ];
+        if package.origin == crate::dashboard::Origin::Home {
+            spans.push(Span::styled("  home", style::special()));
+        }
+        rows.push((Some(index), ListItem::new(Line::from(spans))));
+    }
+    rows
+}
+
+/// The list row of the cursor, counting headings in Software.
+fn selected_row(app: &App) -> usize {
+    let cursor = app.cursor(app.section);
+    if app.section != Section::Software {
+        return cursor;
+    }
+    software_rows(app)
+        .iter()
+        .position(|(index, _)| *index == Some(cursor))
+        .unwrap_or(0)
+}
+
 fn draw_items(frame: &mut Frame, area: Rect, app: &App) {
     let title = match app.section {
         Section::Home => "This computer".to_string(),
-        Section::Software => format!("Software · {}", app.packages.len()),
+        Section::Software => "Installed software".to_string(),
         Section::Updates if !app.marked.is_empty() => {
             format!("Inputs · {} marked", app.marked.len())
         }
-        section => section.title().to_string(),
+        Section::Updates => "Inputs".to_string(),
+        Section::History => "Generations".to_string(),
+        Section::Changes => "Uncommitted changes".to_string(),
     };
+    let block = Block::default()
+        .padding(Padding::new(2, 1, 0, 0))
+        .title(Line::styled(
+            format!("  {title}"),
+            style::accent().add_modifier(Modifier::BOLD),
+        ));
     let items = item_lines(app);
     let empty = items.is_empty();
+    let inner = block.inner(area);
     let list = List::new(items)
-        .block(block(&title, true))
-        .highlight_style(style::selected())
-        .highlight_symbol("");
+        .block(block)
+        .highlight_style(style::accent().add_modifier(Modifier::BOLD))
+        .highlight_symbol("▌ ")
+        .highlight_spacing(HighlightSpacing::Always);
     let mut state = ListState::default();
     if !empty {
-        state.select(Some(app.cursor(app.section)));
+        state.select(Some(selected_row(app)));
     }
     frame.render_stateful_widget(list, area, &mut state);
     if empty {
-        let inner = block("", true).inner(area);
         let text = match app.section {
             Section::Changes => "Working tree is clean",
             Section::History => "No generations found",
@@ -406,16 +430,21 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &App) {
             _ => "Nothing here",
         };
         frame.render_widget(
-            Paragraph::new(Line::styled(format!(" {text}"), style::muted())),
-            inner,
+            Paragraph::new(Line::styled(format!("  {text}"), style::muted())),
+            inner.inner(Margin::new(0, 1)),
         );
     }
 }
 
 fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
     let title = detail::title(app);
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(style::muted())
+        .padding(Padding::new(1, 2, 0, 0))
+        .title(Line::styled(format!("  {title}"), style::bold()));
     let paragraph = Paragraph::new(app.detail.clone())
-        .block(block(&title, false))
+        .block(block)
         .wrap(Wrap { trim: false })
         .scroll((clamp_u16(app.detail_scroll), 0));
     frame.render_widget(paragraph, area);
@@ -430,7 +459,11 @@ pub fn action_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             .map(|card| vec![("⏎", card.action_label)])
             .unwrap_or_default(),
         Section::Updates => vec![("␣", "mark"), ("u", "update"), ("U", "update+apply")],
-        Section::Software => vec![("/", "find software"), ("e", "edit config")],
+        Section::Software => vec![
+            ("[ ]", "group"),
+            ("/", "find software"),
+            ("e", "edit config"),
+        ],
         Section::History => vec![
             ("⏎", "compare"),
             ("a", "go back to it"),
@@ -483,8 +516,11 @@ fn draw_actions(frame: &mut Frame, area: Rect, app: &App) {
             break;
         }
         used = used.saturating_add(width);
-        spans.push(Span::styled(format!(" {key} "), style::chip()));
-        spans.push(Span::raw(format!(" {label} ")));
+        spans.push(Span::styled(
+            format!("  {key}"),
+            style::accent().add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!(" {label}"), style::muted()));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }

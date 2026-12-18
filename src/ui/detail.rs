@@ -19,7 +19,7 @@ pub fn title(app: &App) -> String {
             .map_or_else(|| "Input".to_string(), |(name, _)| name.clone()),
         Section::Software => app
             .selected_package()
-            .map_or_else(|| "Package".to_string(), |p| p.name.clone()),
+            .map_or_else(|| "Package".to_string(), |p| p.label().to_string()),
         Section::History => app.selected_generation().map_or_else(
             || "Generation".to_string(),
             |g| format!("Generation {}", g.number),
@@ -82,20 +82,20 @@ fn card_detail(app: &App) -> Vec<Line<'static>> {
     let Some(card) = app.selected_card() else {
         return Vec::new();
     };
+    // The title is the pane's own; the note says what to expect.
     let mut lines = vec![
         Line::raw(""),
-        Line::styled(
-            format!(" {}", card.title),
-            tone_style(card.tone).add_modifier(ratatui::style::Modifier::BOLD),
-        ),
-        Line::styled(format!(" {}", card.note), style::muted()),
+        Line::styled(format!(" {}", card.note), tone_style(card.tone)),
         Line::raw(""),
     ];
     lines.extend(card.detail.iter().map(|line| Line::raw(format!(" {line}"))));
     if !card.action_label.is_empty() {
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![
-            Span::styled(" ⏎ ", style::chip()),
+            Span::styled(
+                " ⏎",
+                style::accent().add_modifier(ratatui::style::Modifier::BOLD),
+            ),
             Span::raw(format!(" {}", card.action_label)),
         ]));
     }
@@ -106,12 +106,27 @@ fn package_detail(app: &App) -> Vec<Line<'static>> {
     let Some(package) = app.selected_package() else {
         return vec![Line::styled(" No packages found", style::muted())];
     };
-    let mut lines = vec![
-        Line::raw(""),
+    let mut lines = vec![Line::raw("")];
+    for launcher in &package.launchers {
+        if let Some(comment) = &launcher.comment {
+            let text = if package.launchers.len() > 1 {
+                format!(" {} — {comment}", launcher.name)
+            } else {
+                format!(" {comment}")
+            };
+            lines.push(Line::raw(text));
+        }
+    }
+    if lines.len() > 1 {
+        lines.push(Line::raw(""));
+    }
+    lines.extend([
+        field("package", package.name.clone()),
         field(
             "version",
             package.version.clone().unwrap_or_else(|| "—".to_string()),
         ),
+        field("kind", package.kind.title()),
         field(
             "from",
             match package.origin {
@@ -119,8 +134,7 @@ fn package_detail(app: &App) -> Vec<Line<'static>> {
                 Origin::Home => "Home Manager (home.packages)",
             },
         ),
-        field("store path", package.path.display().to_string()),
-    ];
+    ]);
     if !package.outputs.is_empty() {
         lines.push(field("also", package.outputs.join(", ")));
     }
@@ -138,6 +152,11 @@ fn package_detail(app: &App) -> Vec<Line<'static>> {
             ));
         }
     }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        format!(" {}", package.path.display()),
+        style::muted(),
+    ));
     lines.push(Line::raw(""));
     lines.push(Line::styled(
         " / finds more software · e edits the configuration",

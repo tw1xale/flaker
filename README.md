@@ -18,21 +18,24 @@ installed software, history and your configuration, in one terminal screen —
 with Git that stays out of the way until you want it.
 
 ```text
- ❄ flaker  linux  ·  gen 911  ·  NixOS 26.11  ·   master  ● 1 changed
-                   │╭ This computer ─────────────────────────────╮╭ nixpkgs is 3 days old ──────────╮
-▌ 1 Home         4 ││ • linux · NixOS 26.11                      ││                                 │
-  2 Updates      6 ││   generation 911, applied 1h ago           ││ nixpkgs              3 days     │
-  3 Software   174 ││                                            ││ home-manager         5 days     │
-  4 History      4 ││ ! 1 changed file(s) in the configuration   ││ flaker               1 day      │
-  5 Changes      1 ││   s applies them; c commits                ││                                 │
-                   ││                                            ││ ⏎  update                       │
-  /etc/nixos       ││ ✓ nixpkgs is 3 days old                    ││                                 │
-                   ││   u updates everything, then review…       ││                                 │
-                   ││                                            ││                                 │
-                   ││ ✓ 599.3 GiB free                           ││                                 │
-                   ││   4 generation(s)                          ││                                 │
-                   │╰────────────────────────────────────────────╯╰─────────────────────────────────╯
- ⏎  update  s  apply  t  try  b  on boot  /  find  x  clean  !  doctor  g  git  ?  keys  q  quit
+  ❄ flaker   linux · NixOS 26.11 · generation 912            /etc/nixos  master ✓
+   Home    Updates 6    Software 176    History 4    Changes
+──━━━━━━──────────────────────────────────────────────────────────────────────────
+
+  This computer                               │  nixpkgs is 3 days old
+     • linux · NixOS 26.11                    │
+       generation 912, applied 1h ago         │  u updates flake.lock · U applies
+                                              │
+     ! 1 changed file(s) in the configuration │  nixpkgs        3 days
+       s applies them; c commits              │  home-manager   5 days
+                                              │  flaker         1 day
+  ▌  ✓ nixpkgs is 3 days old                  │
+       u updates flake.lock · U applies       │  ⏎ update
+                                              │
+     ✓ 599.3 GiB free                         │
+       4 generation(s)                        │
+
+  ⏎ update  s apply  u update  t try  b on boot  / find  x clean  ! doctor  ? keys
 ```
 
 ## Highlights
@@ -104,7 +107,7 @@ details on the right. The action bar at the bottom shows the keys that apply.
 |----------|--------------------------------------------------------------|---------------------------------------|
 | Home     | what this computer needs: failed services, a pending reboot, changes to apply, update age, free space | `⏎` does what the card says |
 | Updates  | flake inputs with their age and locked revision              | `␣` mark, `u` update, `U` update and apply |
-| Software | installed programs, system and Home Manager, with their programs | `/` find more, `e` edit the configuration |
+| Software | installed software grouped into applications, command-line tools, fonts, themes and system parts; applications show their launcher name and description | `[` `]` jump between groups, `/` find more, `e` edit the configuration |
 | History  | generations with the commit and changes that built them      | `⏎` compare, `a` go back to it, `o` rebuild its commit |
 | Changes  | uncommitted edits with diffs (Git only)                      | `⏎`/`e` edit, `c` commit              |
 

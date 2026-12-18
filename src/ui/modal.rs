@@ -299,6 +299,7 @@ const HELP: &[(&str, &str)] = &[
         "Home · Updates · Software · History · Changes",
     ),
     ("j/k · ↑/↓", "move in the list"),
+    ("[ ]", "previous / next group (Software)"),
     ("< / >", "first / last item"),
     ("J/K · ctrl-d/u", "scroll details"),
     ("⏎", "do what the selected card or item says"),

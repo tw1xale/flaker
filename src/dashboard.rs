@@ -158,8 +158,12 @@ fn updates(facts: &Facts<'_>, now: i64) -> Card {
         1 => format!("{name} is 1 day old"),
         days => format!("{name} is {days} days old"),
     };
-    let mut card = Card::new(tone, title, "u updates everything, then review and apply")
-        .on_enter("update", CardAction::Update);
+    let mut card = Card::new(
+        tone,
+        title,
+        "u updates flake.lock · U also builds and applies",
+    )
+    .on_enter("update", CardAction::Update);
     for (input, time) in &dated {
         let days = now.saturating_sub(*time) / DAY;
         card = card.with(format!("{input:<20} {days} days"));
@@ -349,11 +353,47 @@ pub enum Origin {
     Home,
 }
 
+/// What a package is, judged by what it installs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+    /// Has a launcher entry in `share/applications`.
+    App,
+    /// Puts commands on PATH.
+    Tool,
+    Font,
+    /// Icons, cursors, GTK/Qt themes.
+    Theme,
+    /// Libraries, drivers, data and other system parts.
+    Other,
+}
+
+impl Kind {
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::App => "Applications",
+            Self::Tool => "Command-line tools",
+            Self::Font => "Fonts",
+            Self::Theme => "Themes & icons",
+            Self::Other => "Libraries & system parts",
+        }
+    }
+}
+
+/// A launcher entry: what the desktop shows for an application.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Launcher {
+    pub name: String,
+    pub comment: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {
     pub name: String,
     pub version: Option<String>,
     pub origin: Origin,
+    pub kind: Kind,
+    /// Visible launcher entries, for applications.
+    pub launchers: Vec<Launcher>,
     /// The main output when installed, else the first one.
     pub path: PathBuf,
     /// Extra outputs installed alongside, e.g. `man`, `bin`.
@@ -398,7 +438,72 @@ fn is_internal(name: &str, version: Option<&str>) -> bool {
             ))
 }
 
+/// The `[Desktop Entry]` of a launcher file, unless it is hidden from menus.
+pub fn parse_launcher(text: &str) -> Option<Launcher> {
+    let mut launcher = Launcher::default();
+    let mut in_entry = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "Name" => launcher.name = value.trim().to_string(),
+            "Comment" => launcher.comment = Some(value.trim().to_string()),
+            "NoDisplay" | "Hidden" if value.trim() == "true" => return None,
+            "Type" if value.trim() != "Application" => return None,
+            _ => {}
+        }
+    }
+    (!launcher.name.is_empty()).then_some(launcher)
+}
+
+fn has_entries(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// Sorts a package into a kind by looking at its store path.
+fn classify(package: &mut Package) {
+    let root = package.path.clone();
+    let mut launchers: Vec<Launcher> = std::fs::read_dir(root.join("share/applications"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "desktop"))
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .filter_map(|text| parse_launcher(&text))
+        .collect();
+    launchers.sort_by(|a, b| a.name.cmp(&b.name));
+    launchers.dedup_by(|a, b| a.name == b.name);
+    package.kind = if !launchers.is_empty() {
+        Kind::App
+    } else if has_entries(&root.join("bin")) {
+        Kind::Tool
+    } else if has_entries(&root.join("share/fonts")) {
+        Kind::Font
+    } else if has_entries(&root.join("share/icons")) || has_entries(&root.join("share/themes")) {
+        Kind::Theme
+    } else {
+        Kind::Other
+    };
+    package.launchers = launchers;
+}
+
 impl Package {
+    /// What the list shows: the launcher name for an application.
+    pub fn label(&self) -> &str {
+        match self.launchers.as_slice() {
+            [only] if self.kind == Kind::App => &only.name,
+            _ => &self.name,
+        }
+    }
+
     /// Programs the package puts on PATH.
     pub fn programs(&self) -> Vec<String> {
         let mut programs: Vec<String> = std::fs::read_dir(self.path.join("bin"))
@@ -446,9 +551,21 @@ pub fn packages_from(paths: &str, origin: Origin) -> Vec<Package> {
             origin,
             path: path.to_path_buf(),
             outputs: output.into_iter().collect(),
+            kind: Kind::Other,
+            launchers: Vec::new(),
         });
     }
     packages
+}
+
+/// Groups by kind, then alphabetically by what the list shows.
+pub fn sort_packages(packages: &mut [Package]) {
+    packages.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.label().to_lowercase().cmp(&b.label().to_lowercase()))
+            .then(a.origin.cmp(&b.origin))
+    });
 }
 
 fn references(path: &Path) -> String {
@@ -475,12 +592,8 @@ pub fn installed() -> Vec<Package> {
             packages.extend(packages_from(&references(&home_path), Origin::Home));
         }
     }
-    packages.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then(a.origin.cmp(&b.origin))
-    });
+    packages.iter_mut().for_each(classify);
+    sort_packages(&mut packages);
     packages.dedup_by(|a, b| a.path == b.path);
     packages
 }
@@ -501,6 +614,38 @@ mod tests {
         assert_eq!(packages[1].version, None);
         assert_eq!(packages[2].path, PathBuf::from("/nix/store/eee-acl-2.4.0"));
         assert_eq!(packages[2].outputs, ["man", "bin"]);
+    }
+
+    #[test]
+    fn launchers_skip_hidden_entries() {
+        let shown = "[Desktop Entry]\nType=Application\nName=Firefox\nComment=Browse the web\n\
+                     [Desktop Action new]\nName=New Window\n";
+        assert_eq!(
+            parse_launcher(shown),
+            Some(Launcher {
+                name: "Firefox".into(),
+                comment: Some("Browse the web".into())
+            })
+        );
+        assert_eq!(
+            parse_launcher("[Desktop Entry]\nName=Helper\nNoDisplay=true\n"),
+            None
+        );
+        assert_eq!(parse_launcher("[Desktop Entry]\nType=Link\nName=x\n"), None);
+    }
+
+    #[test]
+    fn packages_group_by_kind() {
+        let mut packages = packages_from(
+            "/nix/store/a-zsh-5.9\n/nix/store/b-firefox-150.0\n/nix/store/c-awk-1.0\n",
+            Origin::System,
+        );
+        packages[1].kind = Kind::App;
+        packages[0].kind = Kind::Tool;
+        packages[2].kind = Kind::Tool;
+        sort_packages(&mut packages);
+        let names: Vec<&str> = packages.iter().map(Package::label).collect();
+        assert_eq!(names, ["firefox", "awk", "zsh"]);
     }
 
     #[test]

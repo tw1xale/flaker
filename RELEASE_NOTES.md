@@ -4,7 +4,8 @@ Flaker now focuses on the NixOS desktop it runs on.
 
 ### New
 - **Home screen:** cards for what this computer needs — failed services, a pending reboot, configuration changes not yet applied, how old nixpkgs is, free space and generations — each with one action on `⏎`.
-- **Software:** installed programs from `environment.systemPackages` and Home Manager, with versions, extra outputs and the programs they provide.
+- **Software:** installed programs from `environment.systemPackages` and Home Manager, grouped into applications, command-line tools, fonts, themes and system parts (`[` `]` jump between groups). Applications show their launcher name and description.
+- **A calmer look:** tabs across the top instead of a sidebar, no boxes around the list and details, key hints without inverted chips.
 - **History:** generations show the commit subject or the package changes that built them.
 - Friendlier actions: `s` apply, `t` try until reboot, `b` apply on next boot.
 - **Arguments for nix:** `--show-trace`, `--impure`, `--offline` and `-L` are passed to builds, and so is everything after `--` (`flaker switch -- --option cores 4`). `general.nix_args` sets defaults.

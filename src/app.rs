@@ -202,7 +202,6 @@ pub struct SystemInfo {
     pub host: String,
     pub nixos_version: Option<String>,
     pub kernel: Option<String>,
-    pub nom: bool,
 }
 
 pub struct App {
@@ -241,7 +240,6 @@ impl App {
             host: whoami::fallible::hostname().unwrap_or_default(),
             nixos_version: read_trimmed("/run/current-system/nixos-version"),
             kernel: read_trimmed("/proc/sys/kernel/osrelease"),
-            nom: nix::nom_program(config.general.nom).is_some(),
         };
         let mut app = Self {
             config,
@@ -852,6 +850,40 @@ impl App {
         }
     }
 
+    /// Software: moves to the next or previous group of packages.
+    fn jump_group(&mut self, forward: bool) {
+        if self.section != Section::Software {
+            return;
+        }
+        let current = self.cursor(Section::Software);
+        let kind_at = |index: usize| self.packages.get(index).map(|p| p.kind);
+        let Some(kind) = kind_at(current) else {
+            return;
+        };
+        let start_of = |index: usize| {
+            let group = kind_at(index);
+            (0..=index)
+                .rev()
+                .take_while(|i| kind_at(*i) == group)
+                .last()
+                .unwrap_or(index)
+        };
+        let target = if forward {
+            (current..self.packages.len()).find(|i| kind_at(*i) != Some(kind))
+        } else {
+            let start = start_of(current);
+            match start.checked_sub(1) {
+                Some(previous) if start == current => Some(start_of(previous)),
+                Some(_) => Some(start),
+                None => Some(0),
+            }
+        };
+        if let Some(target) = target {
+            self.set_cursor(Section::Software, target);
+            self.update_detail();
+        }
+    }
+
     fn select_section(&mut self, section: Section) {
         if self.sections().contains(&section) && self.section != section {
             self.section = section;
@@ -951,6 +983,8 @@ impl App {
                 self.pending = Some(Job::Edit(file));
             }
             KeyCode::Char(' ') if self.section == Section::Updates => self.toggle_mark(),
+            KeyCode::Char(']') => self.jump_group(true),
+            KeyCode::Char('[') => self.jump_group(false),
             KeyCode::Char('a') if self.section == Section::History => self.review_generation(),
             KeyCode::Char('o') => self.build_selected_commit(Some(Activation::Switch)),
             KeyCode::Char('d') => self.build_selected_commit(None),
