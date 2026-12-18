@@ -12,10 +12,11 @@ use crossterm::{
     event, execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use std::io::stdout;
+use std::io::{Read, Write, stdout};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config::Config;
@@ -642,13 +643,103 @@ pub fn run_visible(title: &str, command_desc: &str, cmd: &mut Command) -> Result
         .with_context(|| format!("Failed to start {command_desc}"))
 }
 
-/// Run a visible command and turn a non-zero exit status into an error.
+/// The last bytes a command printed, kept to explain a failure.
+#[derive(Debug, Clone, Default)]
+pub struct Tail(Arc<Mutex<Vec<u8>>>);
+
+impl Tail {
+    const LIMIT: usize = 64 * 1024;
+
+    fn push(&self, bytes: &[u8]) {
+        let Ok(mut buffer) = self.0.lock() else {
+            return;
+        };
+        buffer.extend_from_slice(bytes);
+        let excess = buffer.len().saturating_sub(Self::LIMIT);
+        if excess > 0 {
+            buffer.drain(..excess);
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.0
+            .lock()
+            .map(|buffer| String::from_utf8_lossy(&buffer).into_owned())
+            .unwrap_or_default()
+    }
+}
+
+/// Copy everything from `source` to `sink` on a thread, keeping a tail.
+pub fn tee<R, W>(mut source: R, mut sink: W, tail: Tail) -> std::thread::JoinHandle<()>
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match source.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let bytes = chunk.get(..read).unwrap_or_default();
+                    tail.push(bytes);
+                    // A closed sink must not stop draining, or the child blocks.
+                    let _ = sink.write_all(bytes).and_then(|()| sink.flush());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+/// Run a visible command while keeping its output for diagnosis.
+pub fn run_captured(
+    title: &str,
+    command_desc: &str,
+    cmd: &mut Command,
+) -> Result<(ExitStatus, String)> {
+    let _suspender = TerminalSuspender::suspend()?;
+    crate::term::header(title, command_desc);
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to start {command_desc}"))?;
+    let tail = Tail::default();
+    let threads: Vec<_> = [
+        child
+            .stdout
+            .take()
+            .map(|out| tee(out, std::io::stdout(), tail.clone())),
+        child
+            .stderr
+            .take()
+            .map(|err| tee(err, std::io::stderr(), tail.clone())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let status = child
+        .wait()
+        .with_context(|| format!("Failed to wait for {command_desc}"))?;
+    for thread in threads {
+        let _ = thread.join();
+    }
+    Ok((status, tail.text()))
+}
+
+/// Run a visible command and turn a non-zero exit status into an error with hints.
 pub fn run_checked(title: &str, command_desc: &str, cmd: &mut Command) -> Result<()> {
-    let status = run_visible(title, command_desc, cmd)?;
+    let (status, output) = run_captured(title, command_desc, cmd)?;
     if status.success() {
         Ok(())
     } else {
-        anyhow::bail!("{command_desc} exited with {status}")
+        anyhow::bail!(crate::diagnose::with_hints(
+            format!("{command_desc} exited with {status}"),
+            &output
+        ))
     }
 }
 

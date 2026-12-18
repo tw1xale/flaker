@@ -79,6 +79,7 @@ pub enum Job {
     Edit(Option<String>),
     Clean(CleanPlan),
     Search(String),
+    Doctor,
 }
 
 #[derive(Debug)]
@@ -90,6 +91,7 @@ pub enum JobOutput {
     Committed(Option<String>),
     Pushed(bool),
     Found(Vec<SearchHit>),
+    Report(Vec<crate::doctor::Check>),
 }
 
 /// What a confirmation leads to.
@@ -635,7 +637,11 @@ impl App {
                 )?))
             }
             Job::Activate(built, mode) => {
-                flow::activate(ctx, built, *mode)?;
+                if let Some(warning) = flow::activate(ctx, built, *mode)? {
+                    // Still on the real terminal: let the user read it before the TUI returns.
+                    crate::term::warn(&warning);
+                    let _ = crate::term::wait_enter();
+                }
                 JobOutput::Done
             }
             Job::Commit {
@@ -657,6 +663,7 @@ impl App {
                 JobOutput::Done
             }
             Job::Search(query) => JobOutput::Found(nix::search(ctx, query)?),
+            Job::Doctor => JobOutput::Report(crate::doctor::run(Ok(ctx), &self.config)),
         })
     }
 
@@ -741,6 +748,16 @@ impl App {
             }
             (Job::PullOnly, _) => self.toast("Pulled"),
             (Job::Clean(_), _) => self.toast("Cleanup finished"),
+            (Job::Doctor, JobOutput::Report(checks)) => {
+                let failed = checks
+                    .iter()
+                    .any(|check| check.level == crate::doctor::Level::Fail);
+                self.modal = Some(Modal::Message {
+                    title: "Doctor".to_string(),
+                    text: crate::doctor::text(&checks),
+                    error: failed,
+                });
+            }
             (Job::Search(query), JobOutput::Found(hits)) => {
                 self.modal = Some(Modal::Results {
                     query,
@@ -868,6 +885,7 @@ impl App {
             KeyCode::Char('/') => {
                 self.modal = Some(Modal::Prompt(Prompt::Search, Input::default()));
             }
+            KeyCode::Char('!') => self.pending = Some(Job::Doctor),
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.refresh();
                 self.toast("Refreshed");

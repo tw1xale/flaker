@@ -1,7 +1,7 @@
 //! Building, activating, comparing and cleaning NixOS and Home Manager generations.
 use crate::actions::{
-    FlakeContext, Target, TargetKind, TerminalSuspender, find_program, make_cmd, run_checked,
-    run_silent, sudo_prefix,
+    FlakeContext, Tail, Target, TargetKind, TerminalSuspender, find_program, make_cmd,
+    run_captured, run_checked, run_silent, sudo_prefix, tee,
 };
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -56,12 +56,7 @@ pub fn profile_path(kind: TargetKind) -> Option<PathBuf> {
     match kind {
         TargetKind::Nixos => Some(PathBuf::from(SYSTEM_PROFILE)),
         TargetKind::Home => {
-            let state = std::env::var_os("XDG_STATE_HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state"))
-                });
+            let state = state_home();
             let candidates = [
                 state.map(|s| s.join("nix/profiles/home-manager")),
                 whoami::fallible::username().ok().map(|user| {
@@ -79,11 +74,28 @@ pub fn profile_path(kind: TargetKind) -> Option<PathBuf> {
     }
 }
 
+fn state_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+}
+
+/// The Home Manager generation activated last.
+///
+/// Home Manager records it in `gcroots/current-home` both standalone and as a NixOS
+/// module; the profile is only advanced by standalone `home-manager switch`.
+pub fn current_home() -> Option<PathBuf> {
+    state_home()
+        .and_then(|state| fs::canonicalize(state.join("home-manager/gcroots/current-home")).ok())
+        .or_else(|| profile_path(TargetKind::Home).and_then(|p| fs::canonicalize(p).ok()))
+}
+
 /// The closure currently in use for a target kind, if any.
 pub fn current_closure(kind: TargetKind) -> Option<PathBuf> {
     match kind {
         TargetKind::Nixos => fs::canonicalize("/run/current-system").ok(),
-        TargetKind::Home => profile_path(kind).and_then(|p| fs::canonicalize(p).ok()),
+        TargetKind::Home => current_home(),
     }
 }
 
@@ -127,16 +139,23 @@ pub fn build(
         Stdio::inherit()
     });
     let mut child = cmd.spawn().context("Failed to start nix build")?;
+    // nom renders the log; a copy is kept to explain a failure.
+    let tail = Tail::default();
+    let mut forward = None;
     let mut monitor = match (nom, child.stderr.take()) {
-        (Some(nom), Some(stderr)) => Some(
-            Command::new(nom)
+        (Some(nom), Some(stderr)) => {
+            let mut monitor = Command::new(nom)
                 .arg("--json")
-                .stdin(Stdio::from(stderr))
+                .stdin(Stdio::piped())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .spawn()
-                .context("Failed to start nom")?,
-        ),
+                .context("Failed to start nom")?;
+            if let Some(input) = monitor.stdin.take() {
+                forward = Some(tee(stderr, input, tail.clone()));
+            }
+            Some(monitor)
+        }
         _ => None,
     };
     let mut stdout = String::new();
@@ -145,12 +164,18 @@ pub fn build(
             .context("Cannot read the build result")?;
     }
     let status = child.wait().context("Failed to wait for nix build")?;
+    if let Some(forward) = forward {
+        let _ = forward.join();
+    }
     if let Some(monitor) = monitor.as_mut() {
         // nom only renders output; the build status is what matters.
         let _ = monitor.wait();
     }
     if !status.success() {
-        bail!("nix build of {} failed ({status})", target.display());
+        bail!(crate::diagnose::with_hints(
+            format!("nix build of {} failed ({status})", target.display()),
+            &tail.text()
+        ));
     }
     let path = stdout
         .lines()
@@ -165,13 +190,21 @@ fn short(rev: &str) -> String {
 }
 
 /// Whether this nixos-rebuild can activate a pre-built closure (`--store-path`).
-fn supports_store_path() -> bool {
+pub fn supports_store_path() -> bool {
     run_silent(Command::new("nixos-rebuild").arg("--help"))
         .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("--store-path"))
 }
 
 /// Put a built closure into use.
-pub fn activate(ctx: &FlakeContext, target: &Target, path: &Path, mode: Activation) -> Result<()> {
+///
+/// Returns a warning when the configuration is active but something in it failed,
+/// e.g. a systemd unit that did not start.
+pub fn activate(
+    ctx: &FlakeContext,
+    target: &Target,
+    path: &Path,
+    mode: Activation,
+) -> Result<Option<String>> {
     match target.kind {
         TargetKind::Nixos => activate_nixos(ctx, path, mode),
         TargetKind::Home => {
@@ -185,12 +218,17 @@ pub fn activate(ctx: &FlakeContext, target: &Target, path: &Path, mode: Activati
                 &format!("ACTIVATING {}", target.display()),
                 &script.display().to_string(),
                 &mut cmd,
-            )
+            )?;
+            Ok(None)
         }
     }
 }
 
-fn activate_nixos(ctx: &FlakeContext, path: &Path, mode: Activation) -> Result<()> {
+/// `switch-to-configuration` exits with 4 when the new configuration is active
+/// but some units failed to start.
+const UNITS_FAILED: i32 = 4;
+
+fn activate_nixos(ctx: &FlakeContext, path: &Path, mode: Activation) -> Result<Option<String>> {
     let elevate = !crate::actions::is_root();
     let mut cmd = make_cmd("nixos-rebuild", &ctx.flake_dir, elevate);
     cmd.arg(mode.verb());
@@ -209,15 +247,23 @@ fn activate_nixos(ctx: &FlakeContext, path: &Path, mode: Activation) -> Result<(
         Activation::Boot => "SETTING BOOT DEFAULT",
         Activation::Test => "TEST-ACTIVATING SYSTEM",
     };
-    run_checked(
-        title,
-        &format!(
-            "{}nixos-rebuild {} {source}",
-            sudo_prefix(elevate),
-            mode.verb()
-        ),
-        &mut cmd,
-    )
+    let description = format!(
+        "{}nixos-rebuild {} {source}",
+        sudo_prefix(elevate),
+        mode.verb()
+    );
+    let (status, output) = run_captured(title, &description, &mut cmd)?;
+    if status.success() {
+        return Ok(None);
+    }
+    let message = format!("{description} exited with {status}");
+    if status.code() == Some(UNITS_FAILED) && mode != Activation::Boot {
+        return Ok(Some(crate::diagnose::with_hints(
+            "The new configuration is active, but some units failed".to_string(),
+            &output,
+        )));
+    }
+    bail!(crate::diagnose::with_hints(message, &output))
 }
 
 /// Update all inputs, or only the named ones.

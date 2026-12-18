@@ -71,6 +71,7 @@ flaker gens                    generations with their commits
 flaker rollback [gen]          activate the previous (or given) generation
 flaker clean [-k N] [-K 7d] [--gcroots] [--optimise] [-n]
 flaker search <query>          search the locked nixpkgs
+flaker doctor                  check tools, Git, tokens, Home Manager links, disk
 flaker hosts | git | edit [file]
 
 global: -f/--flake <ref[#name]>  -H/--host <name>  --home
@@ -89,7 +90,7 @@ details on the right. The action bar at the bottom shows the keys that apply.
 | Changes     | working tree changes with diffs (Git only)    | `⏎`/`e` edit, `c` commit          |
 | History     | commits with their diffs (Git only)           | `⏎` build & compare, `o` switch to it |
 
-Everywhere: `s` switch, `b` boot, `t` test, `B` build, `x` clean, `/` search,
+Everywhere: `s` switch, `b` boot, `t` test, `B` build, `x` clean, `/` search, `!` doctor,
 `g` lazygit, `f`/`p`/`P` fetch/pull/push, `1`–`5` or `tab` sections, `?` all keys.
 
 ## Installation

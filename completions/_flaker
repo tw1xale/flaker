@@ -13,6 +13,7 @@ commands=(
     'clean:delete old generations and collect garbage'
     'search:search the locked nixpkgs'
     'hosts:list configurations'
+    'doctor:check the setup'
     'git:open the Git client'
     'edit:open the flake in an editor'
 )

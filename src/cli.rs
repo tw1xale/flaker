@@ -55,6 +55,7 @@ pub enum Command {
     Clean(CleanArgs),
     Search(String),
     Hosts,
+    Doctor,
     Git,
     Edit(Option<String>),
 }
@@ -95,6 +96,7 @@ COMMANDS:
         -n, --dry-run                  Only show what would be removed
     search <QUERY>                     Search the flake's locked nixpkgs
     hosts                              List configurations in the flake
+    doctor                             Check the setup: tools, Git, tokens, Home Manager, disk
     git                                Open the Git client (lazygit) in the flake
     edit [FILE]                        Open the flake (or a file in it) in your editor
 
@@ -273,6 +275,10 @@ pub fn parse(args: Vec<String>) -> Result<Cli> {
         "hosts" => {
             no_positional(&name, &positional)?;
             Command::Hosts
+        }
+        "doctor" => {
+            no_positional(&name, &positional)?;
+            Command::Doctor
         }
         "git" => {
             no_positional(&name, &positional)?;
@@ -558,8 +564,10 @@ fn rebuild(ctx: &FlakeContext, config: &Config, args: &RebuildArgs) -> Result<()
             args.yes,
             true,
         )? {
-            flow::activate(ctx, &built, mode)?;
-            term::success(&format!("{} done", mode.verb()));
+            match flow::activate(ctx, &built, mode)? {
+                Some(warning) => term::warn(&warning),
+                None => term::success(&format!("{} done", mode.verb())),
+            }
             activated = Some(built.path.clone());
         } else {
             term::info("Not activated");
@@ -732,8 +740,10 @@ fn rollback(ctx: &FlakeContext, generation: Option<u64>, yes: bool) -> Result<()
         yes,
         true,
     )? {
-        flow::activate(ctx, &built, Activation::Switch)?;
-        term::success(&format!("Generation {} is active", chosen.number));
+        match flow::activate(ctx, &built, Activation::Switch)? {
+            Some(warning) => term::warn(&warning),
+            None => term::success(&format!("Generation {} is active", chosen.number)),
+        }
     }
     Ok(())
 }
@@ -843,9 +853,17 @@ pub fn open_git(ctx: &FlakeContext, config: &Config) -> Result<()> {
 
 /// Run a non-interactive-interface command.
 pub fn run(cli: Cli, config: &Config) -> Result<()> {
-    let ctx = crate::actions::detect_flake_context_with(config, &cli.overrides)?;
+    let detected = crate::actions::detect_flake_context_with(config, &cli.overrides);
+    if cli.command == Command::Doctor {
+        let checks = crate::doctor::run(detected.as_ref(), config);
+        if crate::doctor::print(&checks) {
+            bail!("doctor found problems");
+        }
+        return Ok(());
+    }
+    let ctx = detected?;
     match &cli.command {
-        Command::Tui | Command::Help | Command::Version => Ok(()),
+        Command::Tui | Command::Help | Command::Version | Command::Doctor => Ok(()),
         Command::Rebuild(args) => rebuild(&ctx, config, args),
         Command::Update(args) => update(&ctx, config, args),
         Command::Diff(revs) => diff(&ctx, config, revs),

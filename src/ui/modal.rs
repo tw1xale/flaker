@@ -300,6 +300,7 @@ const HELP: &[(&str, &str)] = &[
     ("x", "clean old generations and garbage"),
     ("/", "search the flake's nixpkgs"),
     ("e", "edit the selected file or flake.nix"),
+    ("!", "doctor: check tools, Git, tokens, Home Manager"),
     ("", "Git (only in Git checkouts)"),
     ("c", "commit with a suggested message"),
     ("f · p · P", "fetch · pull --ff-only · push"),

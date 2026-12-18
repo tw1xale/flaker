@@ -1,4 +1,4 @@
-.TH FLAKER 1 "December 2026" "flaker 0.3.0" "User Commands"
+.TH FLAKER 1 "December 2026" "flaker 0.3.1" "User Commands"
 .SH NAME
 flaker \- manage a NixOS flake: build, review, switch, update, clean
 .SH SYNOPSIS
@@ -46,6 +46,12 @@ Delete old generations, collect garbage and refresh boot entries.
 .TP
 \fBsearch\fR \fIQUERY\fR
 Search the nixpkgs revision locked by the flake.
+.TP
+\fBdoctor\fR
+Check the setup without changing it: Nix tools, Git state, the GitHub access token
+(including \fBnix.conf\fR includes you cannot read), Home Manager links left by older
+generations, failed units, a pending reboot, free space and the generation count.
+Exits with 1 when a check fails.
 .TP
 \fBhosts\fR, \fBgit\fR, \fBedit\fR [\fIFILE\fR]
 List configurations; open the Git client; open the flake in an editor.

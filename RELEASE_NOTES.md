@@ -1,3 +1,15 @@
+# ❄️ Flaker v0.3.1
+
+### New
+- **`flaker doctor`** (`!` in the interface) checks the setup without changing it: Nix tools, Git state, the GitHub access token, including `nix.conf` includes the running user cannot read, Home Manager links left by older generations, failed units, a pending reboot, free space and the generation count.
+- **Failure hints:** output of builds, updates and activations is kept and explained when they fail: GitHub rate limits, Home Manager links into the read-only store, failed units with the `journalctl` command, full disks, outdated hashes, untracked files, unfree or insecure packages.
+
+### Fixed
+- A switch whose units failed (exit 4) is reported as active with a warning, recorded in the history and still offered for commit, instead of as a failed activation.
+- The active Home Manager generation is read from `gcroots/current-home`, so package diffs are right when Home Manager runs as a NixOS module.
+
+---
+
 # ❄️ Flaker v0.3.0
 
 Flaker becomes a single place to run a NixOS flake, with Git as an option instead of a requirement.

@@ -70,8 +70,9 @@ pub fn build(
 }
 
 /// Activate a build and note in the journal which commit it came from.
-pub fn activate(ctx: &FlakeContext, built: &Built, mode: Activation) -> Result<()> {
-    nix::activate(ctx, &built.target, &built.path, mode)?;
+/// Activate a build and record it. Returns a warning when activation partly failed.
+pub fn activate(ctx: &FlakeContext, built: &Built, mode: Activation) -> Result<Option<String>> {
+    let warning = nix::activate(ctx, &built.target, &built.path, mode)?;
     let (commit, dirty) = match (&built.rev, ctx.is_git) {
         (Some(rev), _) => (Some(rev.clone()), false),
         (None, true) => (
@@ -92,7 +93,7 @@ pub fn activate(ctx: &FlakeContext, built: &Built, mode: Activation) -> Result<(
     if let Err(error) = crate::state::append(&entry) {
         crate::term::warn(&format!("Could not update the Flaker history: {error:#}"));
     }
-    Ok(())
+    Ok(warning)
 }
 
 fn item_text(item: &ClosureDiffItem) -> String {

@@ -2,6 +2,8 @@ mod actions;
 mod app;
 mod cli;
 mod config;
+mod diagnose;
+mod doctor;
 mod flow;
 mod state;
 mod term;

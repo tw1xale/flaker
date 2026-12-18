@@ -1,4 +1,4 @@
-set -l commands switch boot test build update diff gens generations rollback clean search hosts git edit
+set -l commands switch boot test build update diff gens generations rollback clean search hosts doctor git edit
 complete -c flaker -f
 complete -c flaker -n "not __fish_seen_subcommand_from $commands" -a switch -d "Build, review and activate now"
 complete -c flaker -n "not __fish_seen_subcommand_from $commands" -a boot -d "Build, review and use on next boot"
@@ -11,6 +11,7 @@ complete -c flaker -n "not __fish_seen_subcommand_from $commands" -a rollback -d
 complete -c flaker -n "not __fish_seen_subcommand_from $commands" -a clean -d "Delete old generations, collect garbage"
 complete -c flaker -n "not __fish_seen_subcommand_from $commands" -a search -d "Search the locked nixpkgs"
 complete -c flaker -n "not __fish_seen_subcommand_from $commands" -a hosts -d "List configurations"
+complete -c flaker -n "not __fish_seen_subcommand_from $commands" -a doctor -d "Check the setup"
 complete -c flaker -n "not __fish_seen_subcommand_from $commands" -a git -d "Open the Git client"
 complete -c flaker -n "not __fish_seen_subcommand_from $commands" -a edit -d "Open the flake in an editor"
 complete -c flaker -s f -l flake -r -F -d "Flake path or reference"
