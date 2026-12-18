@@ -15,6 +15,7 @@ commands=(
     'option:search NixOS and Home Manager options'
     'hosts:list configurations'
     'doctor:check the setup'
+    'mcp:serve tools to AI agents'
     'git:open the Git client'
     'edit:open the flake in an editor'
 )

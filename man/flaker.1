@@ -67,6 +67,13 @@ Check the setup without changing it: Nix tools, Git state, the GitHub access tok
 generations, failed units, a pending reboot, free space and the generation count.
 Exits with 1 when a check fails.
 .TP
+\fBmcp\fR
+Serve Flaker to AI agents as a Model Context Protocol server on stdin and stdout.
+The tools report status, health checks, generations, inputs, installed software,
+uncommitted changes, package and option search, the binary cache check and a build
+with its package changes. Nothing is activated and sudo is never used; results carry
+the command the person runs to apply.
+.TP
 \fBhosts\fR, \fBgit\fR, \fBedit\fR [\fIFILE\fR]
 List configurations; open the Git client; open the flake in an editor.
 .SH OPTIONS

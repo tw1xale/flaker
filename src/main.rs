@@ -6,6 +6,7 @@ mod dashboard;
 mod diagnose;
 mod doctor;
 mod flow;
+mod mcp;
 mod state;
 mod term;
 #[cfg(test)]

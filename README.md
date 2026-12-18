@@ -93,6 +93,7 @@ flaker clean [-k N] [-K 7d] [--gcroots] [--optimise] [-n]
 flaker search <query>          search packages (--local: offline, -o: options)
 flaker option <query>          search NixOS and Home Manager options
 flaker doctor                  check tools, Git, tokens, Home Manager links, disk
+flaker mcp                     serve tools to AI agents over stdio (never applies)
 flaker hosts | git | edit [file]
 
 global: -f/--flake <ref[#name]>  -H/--host <name>  --home
@@ -118,6 +119,38 @@ Everywhere: `s` apply, `t` try until reboot, `b` apply on next boot, `B` build o
 Flaker works on the configuration checked out on this machine (`/etc/nixos`,
 `~/nixos`, … or `--flake <dir>`); it builds this host's `nixosConfigurations`
 entry and, when present, your `homeConfigurations`.
+
+## For AI agents
+
+`flaker mcp` serves Flaker as an [MCP](https://modelcontextprotocol.io) server on
+stdio, so an agent can inspect and build your configuration without root:
+
+| Tool | What it returns |
+|---|---|
+| `status` | machine, generation, Git state and the Home cards |
+| `doctor` | health checks with fix hints |
+| `generations`, `inputs`, `software`, `changes` | history, flake inputs, installed software by group, uncommitted diffs |
+| `search` | packages, or NixOS and Home Manager options with `options: true` |
+| `cache_check` | what a build downloads and what compiles locally |
+| `build` | builds as the user and lists the package changes against the running system |
+
+No tool activates a configuration, edits files or calls sudo. Results carry the
+command to apply (`flaker -f /etc/nixos switch`), which the agent hands to you.
+
+```sh
+claude mcp add flaker -- flaker -f /etc/nixos mcp     # Claude Code
+codex mcp add flaker -- flaker -f /etc/nixos mcp      # Codex
+```
+
+Other clients take the same command in their MCP settings, e.g. Gemini CLI's
+`~/.gemini/settings.json`:
+
+```json
+{ "mcpServers": { "flaker": { "command": "flaker", "args": ["-f", "/etc/nixos", "mcp"] } } }
+```
+
+[`skills/flaker/SKILL.md`](skills/flaker/SKILL.md) describes the workflow for
+agents that load skills: find the option, edit, `cache_check`, `build`, hand over.
 
 ## Installation
 

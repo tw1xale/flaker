@@ -3,7 +3,7 @@ _flaker() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="switch boot test build update diff gens rollback clean search option hosts doctor git edit"
+    commands="switch boot test build update diff gens rollback clean search option hosts doctor mcp git edit"
     opts="-f --flake -H --host --home -h --help -V --version --show-trace --impure --offline -L --print-build-logs"
 
     case "${prev}" in
