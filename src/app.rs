@@ -2,6 +2,7 @@
 //!
 //! Long-running work is expressed as a [`Job`] that the main loop runs on the
 //! real terminal; [`App::finish`] then decides what to show or ask next.
+use crate::dashboard::{Card, CardAction, Package};
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use std::collections::{BTreeSet, HashMap};
@@ -11,6 +12,7 @@ use tui_input::backend::crossterm::EventHandler;
 
 use crate::actions::lock::{self, InputChange, LockedInput};
 use crate::actions::nix::{self, Activation, CleanPlan, Generation, SearchHit};
+use crate::actions::search::{Found, Scope};
 use crate::actions::{FlakeContext, Target, TargetKind, git};
 use crate::config::{Config, Policy};
 use crate::flow::{self, Built, CommitScope};
@@ -18,34 +20,39 @@ use crate::flow::{self, Built, CommitScope};
 /// Sections listed in the left column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
-    Overview,
-    Inputs,
-    Generations,
-    Changes,
+    /// What this computer needs: status cards.
+    Home,
+    /// Flake inputs and their age.
+    Updates,
+    /// Installed programs.
+    Software,
+    /// Generations with the commits that built them.
     History,
+    /// Uncommitted edits to the configuration.
+    Changes,
 }
 
 impl Section {
     pub const ALL: [Self; 5] = [
-        Self::Overview,
-        Self::Inputs,
-        Self::Generations,
-        Self::Changes,
+        Self::Home,
+        Self::Updates,
+        Self::Software,
         Self::History,
+        Self::Changes,
     ];
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
-            Self::Inputs => "Inputs",
-            Self::Generations => "Generations",
-            Self::Changes => "Changes",
+            Self::Home => "Home",
+            Self::Updates => "Updates",
+            Self::Software => "Software",
             Self::History => "History",
+            Self::Changes => "Changes",
         }
     }
 
     pub const fn needs_git(self) -> bool {
-        matches!(self, Self::Changes | Self::History)
+        matches!(self, Self::Changes)
     }
 }
 
@@ -78,7 +85,7 @@ pub enum Job {
     OpenGit,
     Edit(Option<String>),
     Clean(CleanPlan),
-    Search(String),
+    Search(Scope, String),
     Doctor,
 }
 
@@ -90,7 +97,7 @@ pub enum JobOutput {
     Updated(Vec<InputChange>),
     Committed(Option<String>),
     Pushed(bool),
-    Found(Vec<SearchHit>),
+    Found(Found),
     Report(Vec<crate::doctor::Check>),
 }
 
@@ -156,7 +163,7 @@ pub struct CommitDialog {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Prompt {
-    Search,
+    Search(Scope),
 }
 
 #[derive(Debug, Clone)]
@@ -168,7 +175,10 @@ pub enum Modal {
     Prompt(Prompt, Input),
     Results {
         query: String,
+        scope: Scope,
         hits: Vec<SearchHit>,
+        /// Sources that could not be searched.
+        notes: Vec<String>,
         cursor: usize,
     },
     Message {
@@ -190,7 +200,6 @@ pub struct Toast {
 #[derive(Debug, Clone, Default)]
 pub struct SystemInfo {
     pub host: String,
-    pub user: String,
     pub nixos_version: Option<String>,
     pub kernel: Option<String>,
     pub nom: bool,
@@ -205,6 +214,8 @@ pub struct App {
     pub detail_scroll: usize,
     pub detail: Vec<ratatui::text::Line<'static>>,
     pub targets: Vec<Target>,
+    pub cards: Vec<Card>,
+    pub packages: Vec<Package>,
     pub inputs: Vec<(String, Option<LockedInput>)>,
     pub marked: BTreeSet<String>,
     pub generations: Vec<Generation>,
@@ -228,7 +239,6 @@ impl App {
     pub fn new(config: Config, ctx: FlakeContext) -> Self {
         let info = SystemInfo {
             host: whoami::fallible::hostname().unwrap_or_default(),
-            user: whoami::fallible::username().unwrap_or_default(),
             nixos_version: read_trimmed("/run/current-system/nixos-version"),
             kernel: read_trimmed("/proc/sys/kernel/osrelease"),
             nom: nix::nom_program(config.general.nom).is_some(),
@@ -237,11 +247,13 @@ impl App {
             config,
             ctx,
             info,
-            section: Section::Overview,
+            section: Section::Home,
             cursors: HashMap::new(),
             detail_scroll: 0,
             detail: Vec::new(),
             targets: Vec::new(),
+            cards: Vec::new(),
+            packages: Vec::new(),
             inputs: Vec::new(),
             marked: BTreeSet::new(),
             generations: Vec::new(),
@@ -279,7 +291,7 @@ impl App {
             .and_then(|profile| nix::list_generations(&profile).ok())
             .unwrap_or_default();
         self.journal = crate::state::load();
-        if self.ctx.is_git && self.ctx.can_modify() {
+        if self.ctx.is_git {
             self.repo = git::status(&self.ctx.flake_dir).ok();
             self.commits = git::recent_commits(&self.ctx.flake_dir, 200).unwrap_or_default();
         } else {
@@ -287,6 +299,19 @@ impl App {
             self.commits = Vec::new();
         }
         self.info.nixos_version = read_trimmed("/run/current-system/nixos-version");
+        self.packages = crate::dashboard::installed();
+        self.cards = crate::dashboard::cards(&crate::dashboard::Facts {
+            ctx: &self.ctx,
+            config: &self.config,
+            host: &self.info.host,
+            nixos_version: self.info.nixos_version.as_deref(),
+            kernel: self.info.kernel.as_deref(),
+            inputs: &self.inputs,
+            generations: &self.generations,
+            journal: &self.journal,
+            repo: self.repo.as_ref(),
+            targets: &self.targets,
+        });
         self.clamp_cursors();
         self.update_detail();
     }
@@ -301,11 +326,11 @@ impl App {
 
     pub fn item_count(&self, section: Section) -> usize {
         match section {
-            Section::Overview => self.targets.len(),
-            Section::Inputs => self.inputs.len(),
-            Section::Generations => self.generations.len(),
+            Section::Home => self.cards.len(),
+            Section::Updates => self.inputs.len(),
+            Section::Software => self.packages.len(),
+            Section::History => self.generations.len(),
             Section::Changes => self.repo.as_ref().map_or(0, |r| r.changes.len()),
-            Section::History => self.commits.len(),
         }
     }
 
@@ -323,12 +348,12 @@ impl App {
             self.set_cursor(section, self.cursor(section));
         }
         if !self.sections().contains(&self.section) {
-            self.section = Section::Overview;
+            self.section = Section::Home;
         }
     }
 
     pub fn selected_generation(&self) -> Option<&Generation> {
-        self.generations.get(self.cursor(Section::Generations))
+        self.generations.get(self.cursor(Section::History))
     }
 
     pub fn selected_change(&self) -> Option<&git::FileChange> {
@@ -337,8 +362,20 @@ impl App {
             .and_then(|r| r.changes.get(self.cursor(Section::Changes)))
     }
 
-    pub fn selected_commit(&self) -> Option<&(String, String, i64)> {
-        self.commits.get(self.cursor(Section::History))
+    pub fn selected_card(&self) -> Option<&Card> {
+        self.cards.get(self.cursor(Section::Home))
+    }
+
+    pub fn selected_package(&self) -> Option<&Package> {
+        self.packages.get(self.cursor(Section::Software))
+    }
+
+    /// The subject of a commit, when it is among the recent ones.
+    pub fn commit_subject(&self, hash: &str) -> Option<&str> {
+        self.commits
+            .iter()
+            .find(|(full, _, _)| full.starts_with(hash) || hash.starts_with(full.as_str()))
+            .map(|(_, subject, _)| subject.as_str())
     }
 
     pub fn journal_entry(&self, generation: &Generation) -> Option<&crate::state::Entry> {
@@ -371,13 +408,6 @@ impl App {
 
     fn start(&mut self, request: Request) {
         if request.update.is_some() {
-            if !self.ctx.can_modify() {
-                self.toast = Some(Toast {
-                    text: "A remote flake cannot be updated; open a local checkout".to_string(),
-                    error: true,
-                });
-                return;
-            }
             if self.ctx.is_git
                 && let Err(error) = git::ensure_path_clean(&self.ctx.flake_dir, "flake.lock")
             {
@@ -628,6 +658,17 @@ impl App {
                     Some(rev) => Some(git::resolve(&ctx.flake_dir, rev)?),
                     None => None,
                 };
+                if rev.is_none()
+                    && !flow::check_cache(
+                        ctx,
+                        &self.config,
+                        &ctx.target,
+                        request.update.is_some(),
+                        false,
+                    )?
+                {
+                    return Ok(JobOutput::Updated(changes));
+                }
                 JobOutput::Built(Box::new(flow::build(
                     ctx,
                     &self.config,
@@ -662,7 +703,9 @@ impl App {
                 nix::execute_clean(plan)?;
                 JobOutput::Done
             }
-            Job::Search(query) => JobOutput::Found(nix::search(ctx, query)?),
+            Job::Search(scope, query) => {
+                JobOutput::Found(crate::actions::search::search(ctx, *scope, query, false)?)
+            }
             Job::Doctor => JobOutput::Report(crate::doctor::run(Ok(ctx), &self.config)),
         })
     }
@@ -682,7 +725,7 @@ impl App {
                     Job::Fetch(_) | Job::FetchOnly => "Fetch failed",
                     Job::Pull(_) | Job::PullOnly => "Pull failed",
                     Job::Clean(_) => "Cleanup failed",
-                    Job::Search(_) => "Search failed",
+                    Job::Search(..) => "Search failed",
                     _ => "Error",
                 };
                 self.error(title, &error);
@@ -717,6 +760,11 @@ impl App {
                     filtering: false,
                     scroll: 0,
                 }));
+            }
+            (Job::Run(request), JobOutput::Updated(changes))
+                if request.build && changes.is_empty() =>
+            {
+                self.toast("Not built");
             }
             (Job::Run(_), JobOutput::Updated(changes)) => {
                 if changes.is_empty() {
@@ -758,10 +806,12 @@ impl App {
                     error: failed,
                 });
             }
-            (Job::Search(query), JobOutput::Found(hits)) => {
+            (Job::Search(scope, query), JobOutput::Found(found)) => {
                 self.modal = Some(Modal::Results {
                     query,
-                    hits,
+                    scope,
+                    hits: found.hits,
+                    notes: found.notes,
                     cursor: 0,
                 });
             }
@@ -883,7 +933,10 @@ impl App {
             KeyCode::Char('U') => self.update_inputs(true),
             KeyCode::Char('x') => self.start_clean(),
             KeyCode::Char('/') => {
-                self.modal = Some(Modal::Prompt(Prompt::Search, Input::default()));
+                self.modal = Some(Modal::Prompt(
+                    Prompt::Search(Scope::Packages),
+                    Input::default(),
+                ));
             }
             KeyCode::Char('!') => self.pending = Some(Job::Doctor),
             KeyCode::Char('r') | KeyCode::Char('R') => {
@@ -897,8 +950,8 @@ impl App {
                 };
                 self.pending = Some(Job::Edit(file));
             }
-            KeyCode::Char(' ') if self.section == Section::Inputs => self.toggle_mark(),
-            KeyCode::Char('a') if self.section == Section::Generations => self.review_generation(),
+            KeyCode::Char(' ') if self.section == Section::Updates => self.toggle_mark(),
+            KeyCode::Char('a') if self.section == Section::History => self.review_generation(),
             KeyCode::Char('o') => self.build_selected_commit(Some(Activation::Switch)),
             KeyCode::Char('d') => self.build_selected_commit(None),
             _ if self.repo.is_some() => self.handle_git_key(key.code),
@@ -920,8 +973,7 @@ impl App {
     /// Commit behind the selection: the history entry, or what built a generation.
     fn selected_rev(&self) -> Option<String> {
         match self.section {
-            Section::History => self.selected_commit().map(|c| c.0.clone()),
-            Section::Generations => self
+            Section::History => self
                 .selected_generation()
                 .and_then(|g| self.journal_entry(g))
                 .and_then(|e| e.commit.clone()),
@@ -930,7 +982,7 @@ impl App {
     }
 
     fn build_selected_commit(&mut self, mode: Option<Activation>) {
-        if !matches!(self.section, Section::History | Section::Generations) {
+        if self.section != Section::History {
             return;
         }
         match self.selected_rev() {
@@ -939,8 +991,26 @@ impl App {
         }
     }
 
+    fn card_action(&mut self, action: CardAction) {
+        match action {
+            CardAction::Update => self.update_inputs(false),
+            CardAction::Apply => self.rebuild(Some(Activation::Switch)),
+            CardAction::ShowChanges => self.select_section(Section::Changes),
+            CardAction::ShowHistory => self.select_section(Section::History),
+            CardAction::ShowUpdates => self.select_section(Section::Updates),
+            CardAction::Clean => self.start_clean(),
+            CardAction::Doctor => self.pending = Some(Job::Doctor),
+            CardAction::UseTarget(target) => {
+                self.toast(format!("Managing {}", target.display()));
+                self.ctx.target = target;
+                self.refresh();
+            }
+            CardAction::Nothing => {}
+        }
+    }
+
     fn toggle_mark(&mut self) {
-        if let Some((name, _)) = self.inputs.get(self.cursor(Section::Inputs)) {
+        if let Some((name, _)) = self.inputs.get(self.cursor(Section::Updates)) {
             let name = name.clone();
             if !self.marked.remove(&name) {
                 self.marked.insert(name);
@@ -952,24 +1022,34 @@ impl App {
 
     fn select_item(&mut self) {
         match self.section {
-            Section::Overview => {
-                if let Some(target) = self.targets.get(self.cursor(Section::Overview)).cloned()
-                    && target != self.ctx.target
-                {
-                    if target.kind == TargetKind::Home && self.ctx.is_remote {
-                        return;
-                    }
-                    self.toast(format!("Target: {}", target.display()));
-                    self.ctx.target = target;
-                    self.refresh();
+            Section::Home => {
+                if let Some(action) = self.selected_card().map(|card| card.action.clone()) {
+                    self.card_action(action);
                 }
             }
-            Section::Inputs => self.toggle_mark(),
-            Section::Generations => self.review_generation(),
+            Section::Updates => self.toggle_mark(),
+            Section::Software => {
+                if let Some(package) = self.selected_package() {
+                    let list = match package.origin {
+                        crate::dashboard::Origin::System => "environment.systemPackages",
+                        crate::dashboard::Origin::Home => "home.packages",
+                    };
+                    self.modal = Some(Modal::Message {
+                        title: package.name.clone(),
+                        text: format!(
+                            "{} is installed through {list}.\n\n\
+                             To remove it, delete it from that list (e opens the configuration),\n\
+                             then apply with s. Flaker shows what goes away before applying.",
+                            package.name
+                        ),
+                        error: false,
+                    });
+                }
+            }
+            Section::History => self.review_generation(),
             Section::Changes => {
                 self.pending = Some(Job::Edit(self.selected_change().map(|c| c.path.clone())))
             }
-            Section::History => self.build_selected_commit(None),
         }
     }
 
@@ -1078,9 +1158,13 @@ impl App {
                     let value = input.value().trim().to_string();
                     if !value.is_empty() {
                         match prompt {
-                            Prompt::Search => self.pending = Some(Job::Search(value)),
+                            Prompt::Search(scope) => self.pending = Some(Job::Search(scope, value)),
                         }
                     }
+                }
+                KeyCode::Tab => {
+                    let Prompt::Search(scope) = prompt;
+                    self.modal = Some(Modal::Prompt(Prompt::Search(scope.toggled()), input));
                 }
                 _ => {
                     if kb.is_clear_input(&key) {
@@ -1093,7 +1177,9 @@ impl App {
             },
             Modal::Results {
                 query,
+                scope,
                 hits,
+                notes,
                 mut cursor,
             } => {
                 if is_back || matches!(key.code, KeyCode::Char('q')) {
@@ -1108,12 +1194,14 @@ impl App {
                 } else if kb.is_page_up(&key) {
                     cursor = cursor.saturating_sub(10);
                 } else if key.code == KeyCode::Char('/') {
-                    self.modal = Some(Modal::Prompt(Prompt::Search, Input::new(query)));
+                    self.modal = Some(Modal::Prompt(Prompt::Search(scope), Input::new(query)));
                     return;
                 }
                 self.modal = Some(Modal::Results {
                     query,
+                    scope,
                     hits,
+                    notes,
                     cursor,
                 });
             }

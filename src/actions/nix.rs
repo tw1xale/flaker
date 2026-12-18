@@ -4,6 +4,7 @@ use crate::actions::{
     run_captured, run_checked, run_silent, sudo_prefix, tee,
 };
 use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -116,13 +117,15 @@ pub fn build(
     let installable = ctx.installable(target, rev);
     let mut cmd = make_cmd("nix", &ctx.flake_dir, ctx.needs_sudo);
     cmd.args(NIX_FEATURES)
-        .args(["build", &installable, "--no-link", "--print-out-paths"]);
+        .args(["build", &installable, "--no-link", "--print-out-paths"])
+        .args(&ctx.nix_args);
     if nom.is_some() {
         cmd.args(["--log-format", "internal-json", "-v"]);
     }
     let description = format!(
-        "{}nix build {installable}{}",
+        "{}nix build {installable}{}{}",
         sudo_prefix(ctx.needs_sudo),
+        extra_args(&ctx.nix_args),
         if nom.is_some() { " |& nom --json" } else { "" }
     );
     let title = match rev {
@@ -185,6 +188,134 @@ pub fn build(
     Ok(PathBuf::from(path))
 }
 
+/// ` --show-trace --impure` for a command line shown to the user.
+fn extra_args(args: &[String]) -> String {
+    args.iter().map(|arg| format!(" {arg}")).collect()
+}
+
+/// What a build needs: paths substituted from caches and derivations built here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildPlan {
+    /// Store path names (without hash) of derivations built locally.
+    pub build: Vec<String>,
+    pub fetch_count: usize,
+    /// "350.20 MiB download, 1.30 GiB unpacked" as Nix reports it.
+    pub fetch_size: Option<String>,
+}
+
+/// Configuration plumbing NixOS and Home Manager always build; cheap and never cached.
+fn is_plumbing(name: &str) -> bool {
+    const PREFIXES: [&str; 16] = [
+        "nixos-system-",
+        "unit-",
+        "system-",
+        "etc",
+        "home-manager-",
+        "hm_",
+        "hm-",
+        "activate",
+        "X-Restart-Triggers-",
+        "dbus-",
+        "initrd-",
+        "boot.json",
+        "man-cache",
+        "user-environment",
+        "check-",
+        "users-groups",
+    ];
+    const SUFFIXES: [&str; 9] = [
+        ".conf",
+        ".json",
+        ".service",
+        ".target",
+        ".socket",
+        ".timer",
+        ".sh",
+        ".toml",
+        "completions",
+    ];
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        || SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+        || !name.contains(|c: char| c.is_ascii_digit())
+}
+
+impl BuildPlan {
+    /// Derivations that look like real packages: compiled here, possibly for a long time.
+    pub fn packages(&self) -> Vec<&str> {
+        self.build
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !is_plumbing(name))
+            .collect()
+    }
+}
+
+fn store_name(path: &str) -> Option<String> {
+    let base = path.trim().strip_prefix("/nix/store/")?;
+    let (_, name) = base.split_once('-')?;
+    Some(name.strip_suffix(".drv").unwrap_or(name).to_string())
+}
+
+/// Parse the report of `nix build --dry-run`.
+pub fn parse_dry_run(output: &str) -> BuildPlan {
+    #[derive(PartialEq)]
+    enum Section {
+        None,
+        Build,
+        Fetch,
+    }
+    let mut plan = BuildPlan::default();
+    let mut section = Section::None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.ends_with("will be built:") {
+            section = Section::Build;
+        } else if trimmed.contains("will be fetched") {
+            section = Section::Fetch;
+            plan.fetch_size = trimmed
+                .split_once('(')
+                .and_then(|(_, rest)| rest.rsplit_once(')'))
+                .map(|(size, _)| size.to_string());
+        } else if trimmed.starts_with("/nix/store/") {
+            match section {
+                Section::Build => plan.build.extend(store_name(trimmed)),
+                Section::Fetch => plan.fetch_count = plan.fetch_count.saturating_add(1),
+                Section::None => {}
+            }
+        } else if !trimmed.is_empty() {
+            section = Section::None;
+        }
+    }
+    plan
+}
+
+/// Evaluate a target and ask Nix what building it would download and compile.
+pub fn dry_run(ctx: &FlakeContext, target: &Target, rev: Option<&str>) -> Result<BuildPlan> {
+    let installable = ctx.installable(target, rev);
+    let mut cmd = make_cmd("nix", &ctx.flake_dir, ctx.needs_sudo);
+    cmd.args(NIX_FEATURES)
+        .args(["build", &installable, "--dry-run", "--no-link"])
+        .args(&ctx.nix_args);
+    crate::term::info(&format!(
+        "Checking the binary cache: {}nix build {installable} --dry-run",
+        sudo_prefix(ctx.needs_sudo)
+    ));
+    let output = cmd
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .context("Failed to run nix build --dry-run")?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        bail!(crate::diagnose::with_hints(
+            format!("Evaluating {} failed:\n{}", target.display(), stderr.trim()),
+            &stderr
+        ));
+    }
+    Ok(parse_dry_run(&stderr))
+}
+
 fn short(rev: &str) -> String {
     rev.chars().take(7).collect()
 }
@@ -239,8 +370,8 @@ fn activate_nixos(ctx: &FlakeContext, path: &Path, mode: Activation) -> Result<O
     } else {
         // Older nixos-rebuild re-evaluates; the build is already in the store.
         let target = ctx.flake_target();
-        cmd.args(["--flake", &target]);
-        format!("--flake {target}")
+        cmd.args(["--flake", &target]).args(&ctx.nix_args);
+        format!("--flake {target}{}", extra_args(&ctx.nix_args))
     };
     let title = match mode {
         Activation::Switch => "SWITCHING SYSTEM",
@@ -269,7 +400,9 @@ fn activate_nixos(ctx: &FlakeContext, path: &Path, mode: Activation) -> Result<O
 /// Update all inputs, or only the named ones.
 pub fn flake_update(ctx: &FlakeContext, inputs: &[String]) -> Result<()> {
     let mut cmd = make_cmd("nix", &ctx.flake_dir, ctx.needs_sudo);
-    cmd.args(NIX_FEATURES).args(["flake", "update"]);
+    cmd.args(NIX_FEATURES)
+        .args(["flake", "update"])
+        .args(&ctx.nix_args);
     if !inputs.is_empty() {
         cmd.arg("--").args(inputs);
     }
@@ -558,22 +691,12 @@ pub fn execute_clean(plan: &CleanPlan) -> Result<()> {
 }
 
 /// One package found by `nix search`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchHit {
-    pub attr: String,
-    pub version: String,
-    pub description: String,
-}
+pub use crate::actions::search::SearchHit;
 
 /// Nixpkgs as locked by the flake, so results match what a rebuild would install.
 pub fn nixpkgs_reference(ctx: &FlakeContext) -> String {
     let lock = crate::actions::lock::read_lock(&ctx.flake_dir).unwrap_or_default();
-    let input = lock.get("nixpkgs").or_else(|| {
-        lock.iter()
-            .find(|(name, _)| name.starts_with("nixpkgs"))
-            .map(|(_, i)| i)
-    });
-    match input {
+    match crate::actions::search::nixpkgs_input(&lock) {
         Some(input) if input.kind == "github" => match (&input.owner, &input.repo, &input.rev) {
             (Some(owner), Some(repo), Some(rev)) => format!("github:{owner}/{repo}/{rev}"),
             _ => "nixpkgs".to_string(),
@@ -606,6 +729,7 @@ pub fn parse_search(json: &str) -> Result<Vec<SearchHit>> {
                 attr: short,
                 version: field("version"),
                 description: field("description"),
+                ..SearchHit::default()
             }
         })
         .collect();
@@ -660,6 +784,10 @@ pub struct ClosureDiffItem {
     pub size_delta: Option<String>,
     pub kind: DiffKind,
     pub raw: String,
+    /// For rebuilt packages: the dependencies that changed and caused the rebuild.
+    pub because: Vec<String>,
+    /// For rebuilt packages: the package's store paths before and after.
+    pub roots: Option<(PathBuf, PathBuf)>,
 }
 
 /// Strips ANSI escape sequences from strings safely without dropping valid text.
@@ -765,6 +893,8 @@ pub fn parse_diff_closures_output(output: &str) -> Vec<ClosureDiffItem> {
                 size_delta,
                 kind,
                 raw: trimmed.to_string(),
+                because: Vec::new(),
+                roots: None,
             });
         } else {
             items.push(ClosureDiffItem {
@@ -778,6 +908,8 @@ pub fn parse_diff_closures_output(output: &str) -> Vec<ClosureDiffItem> {
                 },
                 kind: DiffKind::Rebuilt,
                 raw: trimmed.to_string(),
+                because: Vec::new(),
+                roots: None,
             });
         }
     }
@@ -810,6 +942,8 @@ pub fn diff_closures(before: &Path, after: &Path) -> Result<Vec<ClosureDiffItem>
 pub struct SystemClosureDiff {
     pub items: Vec<ClosureDiffItem>,
     pub is_identical_closure: bool,
+    /// Closure sizes in bytes, before and after.
+    pub size: Option<(u64, u64)>,
 }
 
 // Size display deliberately rounds integers to one decimal place, never for control flow.
@@ -930,7 +1064,177 @@ fn rebuilt_item(
         after_version: version,
         size_delta,
         kind: DiffKind::Rebuilt,
+        because: Vec::new(),
+        // Only real store paths can be asked for their references.
+        roots: store_dir_of(&canon_before)
+            .zip(store_dir_of(&canon_after))
+            .map(|(before, after)| {
+                (
+                    Path::new("/nix/store").join(before),
+                    Path::new("/nix/store").join(after),
+                )
+            }),
     })
+}
+
+/// `<hash>-<name>` of a path inside the store.
+fn store_dir_of(path: &Path) -> Option<String> {
+    let mut components = path.strip_prefix("/nix/store").ok()?.components();
+    components
+        .next()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+}
+
+/// The name of a store path without its hash: `/nix/store/abc-glibc-2.44` → `glibc-2.44`.
+fn without_hash(path: &str) -> &str {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base.split_once('-').map_or(base, |(_, name)| name)
+}
+
+/// References and closure sizes from `nix path-info --json`, in either of its shapes.
+pub fn parse_path_info(json: &str) -> HashMap<String, (Vec<String>, Option<u64>)> {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let entry = |info: &serde_json::Value| {
+        let references = info
+            .get("references")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(|reference| {
+                // Format 2 lists bare `<hash>-<name>` names.
+                if reference.starts_with('/') {
+                    reference.to_string()
+                } else {
+                    format!("/nix/store/{reference}")
+                }
+            })
+            .collect();
+        let size = info.get("closureSize").and_then(serde_json::Value::as_u64);
+        (references, size)
+    };
+    match value {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .filter(|(_, info)| info.is_object())
+            .map(|(path, info)| (path.clone(), entry(info)))
+            .collect(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|info| Some((info.get("path")?.as_str()?.to_string(), entry(info))))
+            .collect(),
+        _ => HashMap::new(),
+    }
+}
+
+fn path_info(paths: &[&Path], closure_size: bool) -> HashMap<String, (Vec<String>, Option<u64>)> {
+    if paths.is_empty() {
+        return HashMap::new();
+    }
+    let mut cmd = Command::new("nix");
+    cmd.args(NIX_FEATURES).args(["path-info", "--json"]);
+    if closure_size {
+        cmd.arg("-S");
+    }
+    cmd.args(paths);
+    run_silent(&mut cmd)
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| parse_path_info(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default()
+}
+
+/// Direct dependencies whose store path changed between two builds of a package.
+pub fn changed_references(before: &[String], after: &[String], own: &str) -> Vec<String> {
+    let old: std::collections::HashSet<&str> = before.iter().map(String::as_str).collect();
+    let mut changed: Vec<String> = after
+        .iter()
+        .filter(|reference| !old.contains(reference.as_str()))
+        .map(|reference| without_hash(reference).to_string())
+        .filter(|name| name != own)
+        .collect();
+    changed.sort();
+    changed.dedup();
+    changed
+}
+
+/// "via glibc-2.44, openssl-3.5 +2" for a rebuilt package whose cause is known.
+pub fn because_text(item: &ClosureDiffItem) -> Option<String> {
+    const SHOWN: usize = 3;
+    if item.because.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = item
+        .because
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect();
+    let more = item.because.len().saturating_sub(SHOWN);
+    Some(format!(
+        "via {}{}",
+        names.join(", "),
+        if more > 0 {
+            format!(" +{more}")
+        } else {
+            String::new()
+        }
+    ))
+}
+
+/// "20.8 GiB → 20.9 GiB (+120.0 MiB)"
+pub fn size_change(diff: &SystemClosureDiff) -> Option<String> {
+    let (before, after) = diff.size?;
+    let delta = i64::try_from(after)
+        .ok()?
+        .checked_sub(i64::try_from(before).ok()?)?;
+    Some(format!(
+        "{} → {}{}",
+        human_size(before),
+        human_size(after),
+        format_size_delta(delta).map_or_else(String::new, |d| format!(" ({d})"))
+    ))
+}
+
+// Display only: rounding to one decimal place.
+#[expect(
+    clippy::as_conversions,
+    reason = "rounding byte counts for display only"
+)]
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len().saturating_sub(1) {
+        value /= 1024.0;
+        unit = unit.saturating_add(1);
+    }
+    format!("{value:.1} {}", UNITS.get(unit).copied().unwrap_or("B"))
+}
+
+/// Fill in why each rebuilt package was rebuilt, with one `nix path-info` call.
+fn explain_rebuilds(items: &mut [ClosureDiffItem]) {
+    const MAX: usize = 400;
+    let roots: Vec<&Path> = items
+        .iter()
+        .filter_map(|item| item.roots.as_ref())
+        .take(MAX)
+        .flat_map(|(before, after)| [before.as_path(), after.as_path()])
+        .collect();
+    let info = path_info(&roots, false);
+    for item in items.iter_mut() {
+        let Some((before, after)) = &item.roots else {
+            continue;
+        };
+        let refs = |path: &PathBuf| {
+            info.get(&path.display().to_string())
+                .map(|(r, _)| r.clone())
+        };
+        if let (Some(old), Some(new)) = (refs(before), refs(after)) {
+            let own = without_hash(&after.display().to_string()).to_string();
+            item.because = changed_references(&old, &new, &own);
+        }
+    }
 }
 
 /// Computes closure diff between two system closures (or paths).
@@ -957,6 +1261,7 @@ pub fn closure_diff(
         return Ok(SystemClosureDiff {
             items: Vec::new(),
             is_identical_closure: true,
+            size: None,
         });
     }
 
@@ -965,12 +1270,19 @@ pub fn closure_diff(
         TargetKind::Nixos => &["sw/bin", "sw/sbin"],
         TargetKind::Home => &["home-path/bin"],
     };
-    let rebuilts = find_rebuilt_packages(&before_closure, &after_closure, &items, executable_dirs)?;
+    let mut rebuilts =
+        find_rebuilt_packages(&before_closure, &after_closure, &items, executable_dirs)?;
+    explain_rebuilds(&mut rebuilts);
     items.extend(rebuilts);
+
+    let sizes = path_info(&[&before_closure, &after_closure], true);
+    let size_of = |path: &Path| sizes.get(&path.display().to_string()).and_then(|(_, s)| *s);
+    let size = size_of(&before_closure).zip(size_of(&after_closure));
 
     Ok(SystemClosureDiff {
         items,
         is_identical_closure: false,
+        size,
     })
 }
 
@@ -1223,5 +1535,89 @@ warning: some warning
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].attr, "btop");
         assert_eq!(hits[1].version, "3.4.1");
+    }
+    #[test]
+    fn dry_run_report_is_parsed() {
+        let out = "warning: Git tree is dirty\n\
+            these 4 derivations will be built:\n\
+              /nix/store/aaa-hello-2.12.3_fish-completions.drv\n\
+              /nix/store/bbb-unit-polkit.service.drv\n\
+              /nix/store/ccc-firefox-150.0.drv\n\
+              /nix/store/ddd-nixos-system-box-26.11.drv\n\
+            these 2 paths will be fetched (63.4 KiB download, 273.0 KiB unpacked):\n\
+              /nix/store/eee-hello-2.12.3\n\
+              /nix/store/fff-zlib-1.3\n";
+        let plan = parse_dry_run(out);
+        assert_eq!(plan.build.len(), 4);
+        assert_eq!(plan.fetch_count, 2);
+        assert_eq!(
+            plan.fetch_size.as_deref(),
+            Some("63.4 KiB download, 273.0 KiB unpacked")
+        );
+        assert_eq!(plan.packages(), vec!["firefox-150.0"]);
+        let single = parse_dry_run("this derivation will be built:\n  /nix/store/x-foo-1.0.drv\n");
+        assert_eq!(single.packages(), vec!["foo-1.0"]);
+    }
+
+    #[test]
+    fn path_info_in_both_formats() {
+        let object =
+            r#"{"/nix/store/a-foo-1":{"references":["/nix/store/b-glibc-2.44"],"closureSize":10}}"#;
+        let array = r#"[{"path":"/nix/store/a-foo-1","references":["b-glibc-2.44"]}]"#;
+        let from_object = parse_path_info(object);
+        assert_eq!(
+            from_object.get("/nix/store/a-foo-1"),
+            Some(&(vec!["/nix/store/b-glibc-2.44".to_string()], Some(10)))
+        );
+        let from_array = parse_path_info(array);
+        assert_eq!(
+            from_array.get("/nix/store/a-foo-1").map(|(r, _)| r.clone()),
+            Some(vec!["/nix/store/b-glibc-2.44".to_string()])
+        );
+        assert!(parse_path_info("not json").is_empty());
+    }
+
+    #[test]
+    fn rebuild_causes_are_changed_references() {
+        let before = vec![
+            "/nix/store/1-glibc-2.44".to_string(),
+            "/nix/store/2-zlib-1.3".to_string(),
+            "/nix/store/3-foo-1".to_string(),
+        ];
+        let after = vec![
+            "/nix/store/4-glibc-2.44".to_string(),
+            "/nix/store/2-zlib-1.3".to_string(),
+            "/nix/store/5-foo-1".to_string(),
+        ];
+        let changed = changed_references(&before, &after, "foo-1");
+        assert_eq!(changed, vec!["glibc-2.44".to_string()]);
+        let item = ClosureDiffItem {
+            package: "foo".to_string(),
+            before_version: None,
+            after_version: None,
+            size_delta: None,
+            kind: DiffKind::Rebuilt,
+            raw: String::new(),
+            because: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            roots: None,
+        };
+        assert_eq!(because_text(&item).as_deref(), Some("via a, b, c +1"));
+    }
+
+    #[test]
+    fn closure_size_change_is_readable() {
+        let diff = SystemClosureDiff {
+            items: Vec::new(),
+            is_identical_closure: false,
+            size: Some((
+                2 * 1024 * 1024 * 1024,
+                2 * 1024 * 1024 * 1024 + 5 * 1024 * 1024,
+            )),
+        };
+        assert_eq!(
+            size_change(&diff).as_deref(),
+            Some("2.0 GiB → 2.0 GiB (+5.0 MiB)")
+        );
+        assert_eq!(human_size(512), "512.0 B");
     }
 }

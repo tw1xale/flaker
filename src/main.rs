@@ -2,6 +2,7 @@ mod actions;
 mod app;
 mod cli;
 mod config;
+mod dashboard;
 mod diagnose;
 mod doctor;
 mod flow;
@@ -175,12 +176,12 @@ mod tests {
         let ctx = FlakeContext {
             flake_dir: dir.to_path_buf(),
             flake_ref: dir.display().to_string(),
-            is_remote: false,
             nixos_hosts: vec!["box".to_string()],
             home_configs: vec!["me@box".to_string()],
             target: Target::nixos("box"),
             is_git: false,
             needs_sudo: false,
+            nix_args: Vec::new(),
         };
         let app = App::new(crate::config::Config::default(), ctx);
         // The directory is only read during construction.
@@ -205,12 +206,24 @@ mod tests {
     }
 
     #[test]
-    fn sections_without_git_hide_changes_and_history() {
+    fn sections_without_git_hide_changes() {
         let app = app();
         assert_eq!(
             app.sections(),
-            [Section::Overview, Section::Inputs, Section::Generations]
+            [
+                Section::Home,
+                Section::Updates,
+                Section::Software,
+                Section::History
+            ]
         );
+        assert_eq!(app.section, Section::Home);
+        let titles: Vec<&str> = app.cards.iter().map(|c| c.title.as_str()).collect();
+        assert!(
+            titles.iter().any(|t| t.starts_with("nixpkgs is")),
+            "{titles:?}"
+        );
+        assert!(titles.contains(&"Managing nixos:box"), "{titles:?}");
         assert_eq!(app.targets.len(), 2);
         assert_eq!(app.inputs.len(), 1);
     }
@@ -219,11 +232,12 @@ mod tests {
     fn navigation_marks_inputs_and_switches_target() {
         let mut app = app();
         press(&mut app, KeyCode::Char('2'));
-        assert_eq!(app.section, Section::Inputs);
+        assert_eq!(app.section, Section::Updates);
         press(&mut app, KeyCode::Char(' '));
         assert!(app.marked.contains("nixpkgs"));
+        // The last Home card switches between this machine's configurations.
         press(&mut app, KeyCode::Char('1'));
-        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('>'));
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.ctx.target, Target::home("me@box"));
         press(&mut app, KeyCode::Char('?'));
@@ -251,7 +265,7 @@ mod tests {
     fn interface_renders_at_small_and_large_sizes() {
         let mut app = app();
         for (width, height) in [(20, 5), (80, 24), (200, 60)] {
-            for section in ["1", "2", "3"] {
+            for section in ["1", "2", "3", "4"] {
                 press(&mut app, KeyCode::Char(section.chars().next().unwrap()));
                 let screen = render(&app, width, height);
                 if width >= 80 {
@@ -272,5 +286,41 @@ mod tests {
         }
         let screen = render(&app, 40, 12);
         assert!(screen.contains('界'));
+    }
+
+    #[test]
+    fn search_prompt_switches_to_options_and_results_render() {
+        use crate::actions::search::{Scope, SearchHit};
+        let mut app = app();
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Tab);
+        assert!(render(&app, 80, 20).contains("options"));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            app.pending,
+            Some(crate::app::Job::Search(Scope::Options, _))
+        ));
+        app.modal = Some(crate::app::Modal::Results {
+            query: "fish".to_string(),
+            scope: Scope::Options,
+            hits: vec![SearchHit {
+                attr: "programs.fish.enable".to_string(),
+                version: "boolean".to_string(),
+                description: "Whether to enable fish.".to_string(),
+                tag: "Home Manager".to_string(),
+                extra: vec!["default: false".to_string()],
+            }],
+            notes: vec!["NixOS options: offline".to_string()],
+            cursor: 0,
+        });
+        for (width, height) in [(100, 30), (30, 8), (12, 4)] {
+            let screen = render(&app, width, height);
+            if width > 50 {
+                assert!(screen.contains("programs.fish.enable"));
+                assert!(screen.contains("default: false"));
+                assert!(screen.contains("offline"));
+            }
+        }
     }
 }

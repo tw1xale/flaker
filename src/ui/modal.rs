@@ -10,6 +10,7 @@ use tui_input::Input;
 
 use super::{centered, clamp_u16, style};
 use crate::actions::nix::{ClosureDiffItem, DiffKind};
+use crate::actions::search::Scope;
 use crate::app::{App, CommitDialog, Modal, Review};
 
 fn frame_block(title: &str, border: ratatui::style::Style) -> Block<'static> {
@@ -103,6 +104,9 @@ pub fn item_line(item: &ClosureDiffItem) -> Line<'static> {
     if !size.is_empty() {
         spans.push(Span::styled(format!("  {size}"), style::muted()));
     }
+    if let Some(text) = crate::actions::nix::because_text(item) {
+        spans.push(Span::styled(format!("  {text}"), style::muted()));
+    }
     Line::from(spans)
 }
 
@@ -138,6 +142,12 @@ fn draw_review(frame: &mut Frame, area: Rect, review: &Review) {
                     style::info(),
                 ),
             ]));
+            if let Some(size) = crate::actions::nix::size_change(diff) {
+                header.push(Line::from(vec![
+                    Span::styled(" closure ", style::muted()),
+                    Span::raw(size),
+                ]));
+            }
         }
     }
     let items = review.visible_items();
@@ -283,25 +293,29 @@ fn draw_text(
 }
 
 const HELP: &[(&str, &str)] = &[
-    ("", "Navigation"),
-    ("1-5 · tab · h/l", "choose a section"),
+    ("", "Moving around"),
+    (
+        "1-5 · tab · h/l",
+        "Home · Updates · Software · History · Changes",
+    ),
     ("j/k · ↑/↓", "move in the list"),
     ("< / >", "first / last item"),
     ("J/K · ctrl-d/u", "scroll details"),
-    ("⏎", "open / use the selected item"),
-    ("", "System"),
-    ("s · b · t", "build, review, then switch / boot / test"),
+    ("⏎", "do what the selected card or item says"),
+    ("", "Your system"),
+    ("s", "apply the configuration: build, review, switch"),
+    ("t", "try it until the next reboot"),
+    ("b", "use it from the next boot"),
     ("B", "build and review only"),
-    ("u · U", "update inputs (marked or all) · and switch"),
-    ("␣", "mark an input (Inputs)"),
-    ("a", "activate the selected generation"),
-    ("o", "rebuild and switch to the selected commit"),
-    ("d", "build the selected commit and compare"),
-    ("x", "clean old generations and garbage"),
-    ("/", "search the flake's nixpkgs"),
-    ("e", "edit the selected file or flake.nix"),
+    ("u · U", "update inputs (marked or all) · and apply"),
+    ("␣", "mark an input (Updates)"),
+    ("a", "go back to the selected generation (History)"),
+    ("o · d", "rebuild / compare the commit of a generation"),
+    ("x", "clean old generations and free space"),
+    ("/", "find software; tab in the prompt: options"),
     ("!", "doctor: check tools, Git, tokens, Home Manager"),
-    ("", "Git (only in Git checkouts)"),
+    ("e", "edit the selected file or the configuration"),
+    ("", "Git (when the configuration is a Git checkout)"),
     ("c", "commit with a suggested message"),
     ("f · p · P", "fetch · pull --ff-only · push"),
     ("g", "open lazygit (general.git_client)"),
@@ -377,22 +391,32 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, modal: &Modal) {
             );
         }
         Modal::Commit(dialog) => draw_commit(frame, area, dialog),
-        Modal::Prompt(_, input) => {
+        Modal::Prompt(crate::app::Prompt::Search(scope), input) => {
             let popup = dialog_area(area, 64, 3);
             frame.render_widget(Clear, popup);
-            let block = frame_block("Search nixpkgs", style::accent());
+            let (title, placeholder, other) = match scope {
+                Scope::Packages => ("Search packages", "package name or words", "options"),
+                Scope::Options => (
+                    "Search NixOS and Home Manager options",
+                    "option name or words",
+                    "packages",
+                ),
+            };
+            let block = frame_block(title, style::accent());
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
             let (body, hint) = split(inner);
-            render_input(frame, body, input, "package name or words");
+            render_input(frame, body, input, placeholder);
             frame.render_widget(
-                Paragraph::new(hints(&[("⏎", "search"), ("esc", "cancel")])),
+                Paragraph::new(hints(&[("⏎", "search"), ("tab", other), ("esc", "cancel")])),
                 hint,
             );
         }
         Modal::Results {
             query,
+            scope,
             hits,
+            notes,
             cursor,
         } => {
             let popup = centered(
@@ -402,24 +426,45 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, modal: &Modal) {
             );
             frame.render_widget(Clear, popup);
             let block = frame_block(
-                &format!("{} result(s) for “{query}”", hits.len()),
+                &format!("{} {} for “{query}”", hits.len(), scope.label()),
                 style::accent(),
             );
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
             let (body, hint) = split(inner);
+            let note_height = clamp_u16(notes.len()).min(body.height / 2);
+            let [notes_area, list_area] =
+                Layout::vertical([Constraint::Length(note_height), Constraint::Fill(1)])
+                    .areas(body);
+            let note_lines: Vec<Line> = notes
+                .iter()
+                .map(|note| Line::styled(format!(" ! {note}"), style::warn()))
+                .collect();
+            frame.render_widget(Paragraph::new(note_lines), notes_area);
             let items: Vec<ListItem> = hits
                 .iter()
-                .map(|hit| {
-                    let mut lines = vec![Line::from(vec![
+                .enumerate()
+                .map(|(index, hit)| {
+                    let mut head = vec![
                         Span::styled(format!(" {}", hit.attr), style::bold()),
                         Span::styled(format!("  {}", hit.version), style::good()),
-                    ])];
+                    ];
+                    if !hit.tag.is_empty() {
+                        head.push(Span::styled(format!("  {}", hit.tag), style::muted()));
+                    }
+                    let mut lines = vec![Line::from(head)];
                     if !hit.description.is_empty() {
                         lines.push(Line::styled(
                             format!("   {}", hit.description),
                             style::muted(),
                         ));
+                    }
+                    if index == *cursor {
+                        lines.extend(
+                            hit.extra
+                                .iter()
+                                .map(|line| Line::styled(format!("   {line}"), style::info())),
+                        );
                     }
                     ListItem::new(lines)
                 })
@@ -430,12 +475,15 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, modal: &Modal) {
             }
             frame.render_stateful_widget(
                 List::new(items).highlight_style(style::selected()),
-                body,
+                list_area,
                 &mut state,
             );
-            let hint_text = hits.get(*cursor).map_or_else(String::new, |hit| {
-                format!("  add pkgs.{} to your packages", hit.attr)
-            });
+            let hint_text = hits
+                .get(*cursor)
+                .map_or_else(String::new, |hit| match scope {
+                    Scope::Packages => format!("  add pkgs.{} to your packages", hit.attr),
+                    Scope::Options => format!("  {} = …;", hit.attr),
+                });
             let mut line = hints(&[("/", "new search"), ("esc", "close")]);
             line.spans.push(Span::styled(hint_text, style::muted()));
             frame.render_widget(Paragraph::new(line), hint);

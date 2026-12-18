@@ -25,6 +25,14 @@ pub struct GeneralConfig {
     #[serde(default = "default_true")]
     pub nom: bool,
 
+    /// Extra arguments for every `nix build`, e.g. `["--show-trace"]`.
+    #[serde(default)]
+    pub nix_args: Vec<String>,
+
+    /// When to check the binary cache before building.
+    #[serde(default)]
+    pub cache_check: CacheCheck,
+
     /// Pre-0.3 retention setting; still honoured as `clean.keep_since` when that is unset.
     #[serde(default)]
     pub gc_delete_older_than: String,
@@ -38,6 +46,8 @@ impl Default for GeneralConfig {
             git_client: String::new(),
             editor: String::new(),
             nom: true,
+            nix_args: Vec::new(),
+            cache_check: CacheCheck::default(),
             gc_delete_older_than: String::new(),
         }
     }
@@ -76,6 +86,17 @@ impl GeneralConfig {
             .map(str::to_string)
             .collect()
     }
+}
+
+/// When a build first shows what will be downloaded and what compiled locally.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheCheck {
+    /// After inputs were updated: that is when large local builds appear.
+    #[default]
+    Update,
+    Always,
+    Never,
 }
 
 /// Whether Flaker asks before a Git step, does it unasked, or never does it.
@@ -387,6 +408,13 @@ editor = ""
 
 # Show builds through nix-output-monitor when `nom` is installed.
 nom = true
+
+# Extra arguments for every nix build, e.g. ["--show-trace", "--impure"].
+nix_args = []
+
+# Before building, show what is downloaded and what is compiled locally, and ask
+# when packages would be compiled: "update" (after updating inputs), "always", "never".
+cache_check = "update"
 
 [git]
 # After a successful switch/boot/test/update: "ask", "always" or "never".

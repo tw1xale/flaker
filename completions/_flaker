@@ -11,7 +11,8 @@ commands=(
     'gens:list generations'
     'rollback:activate an earlier generation'
     'clean:delete old generations and collect garbage'
-    'search:search the locked nixpkgs'
+    'search:search packages'
+    'option:search NixOS and Home Manager options'
     'hosts:list configurations'
     'doctor:check the setup'
     'git:open the Git client'
@@ -24,6 +25,12 @@ _arguments -C \
     '--home[Home Manager configuration]' \
     '(-h --help)'{-h,--help}'[print help]' \
     '(-V --version)'{-V,--version}'[print version]' \
+    '--show-trace[pass --show-trace to nix]' \
+    '--impure[pass --impure to nix]' \
+    '--offline[pass --offline to nix]' \
+    '(-L --print-build-logs)'{-L,--print-build-logs}'[pass -L to nix]' \
+    '(-o --options)'{-o,--options}'[search options]' \
+    '--local[search the locked nixpkgs offline]' \
     '(-u --update)'{-u,--update}'[update all inputs first]' \
     '*'{-i,--input}'[update this input first]:input:' \
     '(-r --rev)'{-r,--rev}'[build a commit]:revision:' \

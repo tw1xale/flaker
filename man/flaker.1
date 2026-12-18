@@ -1,4 +1,4 @@
-.TH FLAKER 1 "December 2026" "flaker 0.3.1" "User Commands"
+.TH FLAKER 1 "December 2026" "flaker 0.4.0" "User Commands"
 .SH NAME
 flaker \- manage a NixOS flake: build, review, switch, update, clean
 .SH SYNOPSIS
@@ -14,7 +14,11 @@ packages change, and activates it after you confirm. It can update flake inputs
 that built them, roll back, and clean old generations and garbage.
 Git is optional: after a successful operation Flaker offers a commit with a
 suggested message, according to the \fB[git]\fR settings.
-Without a command, an interactive interface opens.
+Without a command, an interactive interface opens: a Home screen with what the
+computer needs (failed services, a pending reboot, changes to apply, update age,
+free space), the flake inputs, installed software, the history of generations,
+and uncommitted changes.
+Flaker manages the configuration checked out on this machine.
 .SH COMMANDS
 .TP
 \fBswitch\fR | \fBboot\fR | \fBtest\fR | \fBbuild\fR
@@ -26,6 +30,10 @@ Options: \fB\-u\fR/\fB\-\-update\fR update all inputs first;
 \fB\-y\fR/\fB\-\-yes\fR do not ask;
 \fB\-m\fR/\fB\-\-message\fR \fIMSG\fR commit message;
 \fB\-\-commit\fR, \fB\-n\fR/\fB\-\-no\-commit\fR, \fB\-\-push\fR, \fB\-\-no\-push\fR.
+After an update (or always, see \fBgeneral.cache_check\fR) Flaker first runs
+\fBnix build \-\-dry\-run\fR, shows what is downloaded and what is compiled
+locally, and asks before compiling packages that are not in the binary cache.
+The review shows the closure size and the changed dependencies of rebuilt packages.
 .TP
 \fBupdate\fR [\fIINPUT\fR...]
 Update inputs, show the lock changes with compare links, offer to commit \fIflake.lock\fR.
@@ -44,8 +52,14 @@ Delete old generations, collect garbage and refresh boot entries.
 \fB\-k\fR/\fB\-\-keep\fR \fIN\fR, \fB\-K\fR/\fB\-\-keep\-since\fR \fIAGE\fR,
 \fB\-\-gcroots\fR, \fB\-\-optimise\fR, \fB\-\-no\-home\fR, \fB\-n\fR/\fB\-\-dry\-run\fR, \fB\-y\fR.
 .TP
-\fBsearch\fR \fIQUERY\fR
-Search the nixpkgs revision locked by the flake.
+\fBsearch\fR [\fB\-o\fR] [\fB\-\-local\fR] \fIQUERY\fR
+Search packages on search.nixos.org for the channel the flake's nixpkgs follows;
+with \fB\-\-local\fR, or when offline, search the locked nixpkgs with \fBnix search\fR.
+With \fB\-o\fR/\fB\-\-options\fR, search options instead.
+.TP
+\fBoption\fR \fIQUERY\fR
+Search NixOS options (search.nixos.org) and the options of the Home Manager
+revision the flake has locked.
 .TP
 \fBdoctor\fR
 Check the setup without changing it: Nix tools, Git state, the GitHub access token
@@ -57,14 +71,20 @@ Exits with 1 when a check fails.
 List configurations; open the Git client; open the flake in an editor.
 .SH OPTIONS
 .TP
-\fB\-f\fR, \fB\-\-flake\fR \fIREF\fR
-Flake path or reference, optionally with \fI#name\fR.
+\fB\-f\fR, \fB\-\-flake\fR \fIDIR\fR
+Directory of the configuration on this machine, optionally with \fI#name\fR.
 .TP
 \fB\-H\fR, \fB\-\-host\fR \fINAME\fR
 Configuration name (default: this host).
 .TP
 \fB\-\-home\fR
 Operate on a Home Manager configuration (\fIhomeConfigurations\fR).
+.TP
+\fB\-\-show\-trace\fR, \fB\-\-impure\fR, \fB\-\-offline\fR, \fB\-L\fR
+Passed to nix builds, like \fBgeneral.nix_args\fR.
+.TP
+\fB\-\-\fR \fIARGS\fR...
+Pass every following argument to nix builds.
 .TP
 \fB\-h\fR, \fB\-\-help\fR; \fB\-V\fR, \fB\-\-version\fR
 Print help or version.

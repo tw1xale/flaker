@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::actions::lock::InputChange;
 use crate::actions::nix::{self, Activation, ClosureDiffItem, DiffKind, Generation};
+use crate::actions::search::Scope;
 use crate::actions::{FlakeContext, Overrides, TargetKind, git};
 use crate::config::{Config, Policy};
 use crate::flow::{self, Built, CommitScope};
@@ -51,9 +52,16 @@ pub enum Command {
     Update(UpdateArgs),
     Diff(Vec<String>),
     Generations,
-    Rollback { generation: Option<u64>, yes: bool },
+    Rollback {
+        generation: Option<u64>,
+        yes: bool,
+    },
     Clean(CleanArgs),
-    Search(String),
+    Search {
+        query: String,
+        scope: Scope,
+        local: bool,
+    },
     Hosts,
     Doctor,
     Git,
@@ -94,16 +102,22 @@ COMMANDS:
             --optimise                 Deduplicate the store afterwards
             --no-home                  Leave Home Manager generations alone
         -n, --dry-run                  Only show what would be removed
-    search <QUERY>                     Search the flake's locked nixpkgs
+    search <QUERY>                     Search packages on search.nixos.org for the flake's channel
+        -o, --options                  Search NixOS and Home Manager options instead
+            --local                    Search the locked nixpkgs with nix search (offline)
+    option <QUERY>                     Search NixOS and Home Manager options (= search -o)
     hosts                              List configurations in the flake
     doctor                             Check the setup: tools, Git, tokens, Home Manager, disk
     git                                Open the Git client (lazygit) in the flake
     edit [FILE]                        Open the flake (or a file in it) in your editor
 
 OPTIONS:
-    -f, --flake <REF>                  Flake path or reference, optionally with #name
+    -f, --flake <DIR>                  Configuration directory on this machine, optionally #name
     -H, --host <NAME>                  Configuration name (default: this host)
         --home                         Operate on a Home Manager configuration
+        --show-trace, --impure, --offline, -L
+                                       Passed to nix builds
+    -- <ARGS>                          Pass everything after -- to nix builds
     -h, --help                         Print help
     -V, --version                      Print version
 
@@ -143,10 +157,11 @@ pub fn parse(args: Vec<String>) -> Result<Cli> {
     let mut positional: Vec<String> = Vec::new();
     let mut rebuild = RebuildArgs::default();
     let mut clean = CleanArgs::default();
-    let mut only_positional = false;
+    let mut search_options = false;
+    let mut search_local = false;
 
     while let Some(arg) = tokens.items.next() {
-        if only_positional || !arg.starts_with('-') || arg == "-" {
+        if !arg.starts_with('-') || arg == "-" {
             if command_name.is_none() {
                 command_name = Some(arg);
             } else {
@@ -155,8 +170,8 @@ pub fn parse(args: Vec<String>) -> Result<Cli> {
             continue;
         }
         if arg == "--" {
-            only_positional = true;
-            continue;
+            overrides.nix_args.extend(tokens.items.by_ref());
+            break;
         }
         let (flag, inline) = match arg.split_once('=') {
             Some((flag, value)) if flag.starts_with("--") => {
@@ -171,6 +186,11 @@ pub fn parse(args: Vec<String>) -> Result<Cli> {
             "-f" | "--flake" => overrides.flake = Some(tokens.value(&flag, inline)?),
             "-H" | "--host" => overrides.host = Some(tokens.value(&flag, inline)?),
             "--home" => overrides.home = true,
+            "--show-trace" | "--impure" | "--offline" | "-L" | "--print-build-logs" => {
+                overrides.nix_args.push(arg.clone());
+            }
+            "-o" | "--options" => search_options = true,
+            "--local" => search_local = true,
             "-y" | "--yes" => {
                 rebuild.yes = true;
                 clean.yes = true;
@@ -266,11 +286,20 @@ pub fn parse(args: Vec<String>) -> Result<Cli> {
             no_positional(&name, &positional)?;
             Command::Clean(clean)
         }
-        "search" => {
+        "search" | "option" | "options" => {
             if positional.is_empty() {
-                bail!("'search' needs a query");
+                bail!("'{name}' needs a query");
             }
-            Command::Search(positional.join(" "))
+            let scope = if search_options || name != "search" {
+                Scope::Options
+            } else {
+                Scope::Packages
+            };
+            Command::Search {
+                query: positional.join(" "),
+                scope,
+                local: search_local,
+            }
         }
         "hosts" => {
             no_positional(&name, &positional)?;
@@ -308,17 +337,6 @@ fn decide(flag: Option<bool>, policy: Policy, yes: bool, question: &str) -> Resu
         (None, Policy::Never) => Ok(false),
         (None, Policy::Always) => Ok(true),
         (None, Policy::Ask) => ask(question, yes, true),
-    }
-}
-
-fn require_local(ctx: &FlakeContext, action: &str) -> Result<()> {
-    if ctx.can_modify() {
-        Ok(())
-    } else {
-        bail!(
-            "Cannot {action} a remote flake ({}); use a local checkout",
-            ctx.flake_ref
-        )
     }
 }
 
@@ -364,7 +382,14 @@ fn diff_line(item: &ClosureDiffItem) -> String {
             paint(&version(&item.before_version), Tone::Red),
             paint(&version(&item.after_version), Tone::Green)
         ),
-        DiffKind::Rebuilt => format!("  {} {}{size}", paint("↻", Tone::Blue), item.package),
+        DiffKind::Rebuilt => format!(
+            "  {} {}{size}{}",
+            paint("↻", Tone::Blue),
+            item.package,
+            nix::because_text(item)
+                .map(|text| format!("  {}", paint(&text, Tone::Dim)))
+                .unwrap_or_default()
+        ),
     }
 }
 
@@ -393,6 +418,9 @@ pub fn print_built(built: &Built) {
                 count(DiffKind::Removed),
                 count(DiffKind::Rebuilt)
             );
+            if let Some(size) = nix::size_change(diff) {
+                println!("{} {size}", paint("Closure", Tone::Bold));
+            }
             let mut items: Vec<&ClosureDiffItem> = diff.items.iter().collect();
             items.sort_by_key(|item| (item.kind as u8, item.package.to_lowercase()));
             for item in items {
@@ -462,7 +490,6 @@ fn update_step(
     inputs: &[String],
     yes: bool,
 ) -> Result<Vec<InputChange>> {
-    require_local(ctx, "update")?;
     if ctx.is_git {
         git::ensure_path_clean(&ctx.flake_dir, "flake.lock")?;
     }
@@ -488,7 +515,7 @@ fn offer_commit(
     suggested: &str,
     activated: Option<&Path>,
 ) -> Result<()> {
-    if !ctx.is_git || !ctx.can_modify() {
+    if !ctx.is_git {
         return Ok(());
     }
     let files = flow::commit_files(ctx, scope)?;
@@ -543,15 +570,24 @@ fn rebuild(ctx: &FlakeContext, config: &Config, args: &RebuildArgs) -> Result<()
         None => Vec::new(),
     };
     let rev = match &args.rev {
-        Some(rev) => {
-            require_local(ctx, "build a revision of")?;
-            Some(git::resolve(&ctx.flake_dir, rev)?)
-        }
+        Some(rev) => Some(git::resolve(&ctx.flake_dir, rev)?),
         None => {
             track_new_files(ctx, config, args.yes)?;
             None
         }
     };
+    if rev.is_none()
+        && !flow::check_cache(ctx, config, &ctx.target, args.update.is_some(), args.yes)?
+    {
+        if lock_changes.is_empty() {
+            term::info("Not built");
+        } else {
+            term::info(
+                "Not built. flake.lock stays updated: build later, or undo with `git restore flake.lock`",
+            );
+        }
+        return Ok(());
+    }
     let built = flow::build(ctx, config, &ctx.target, rev.as_deref(), lock_changes)?;
     print_built(&built);
 
@@ -619,10 +655,7 @@ fn update(ctx: &FlakeContext, config: &Config, args: &UpdateArgs) -> Result<()> 
 }
 
 fn diff(ctx: &FlakeContext, config: &Config, revs: &[String]) -> Result<()> {
-    let resolve = |rev: &String| -> Result<String> {
-        require_local(ctx, "compare revisions of")?;
-        git::resolve(&ctx.flake_dir, rev)
-    };
+    let resolve = |rev: &String| -> Result<String> { git::resolve(&ctx.flake_dir, rev) };
     let built = match revs {
         [] => flow::build(ctx, config, &ctx.target, None, Vec::new())?,
         [rev] => flow::build(ctx, config, &ctx.target, Some(&resolve(rev)?), Vec::new())?,
@@ -773,19 +806,30 @@ fn clean(config: &Config, args: &CleanArgs) -> Result<()> {
     Ok(())
 }
 
-fn search(ctx: &FlakeContext, query: &str) -> Result<()> {
-    let hits = nix::search(ctx, query)?;
-    if hits.is_empty() {
-        term::info("No packages found");
+fn search(ctx: &FlakeContext, query: &str, scope: Scope, local: bool) -> Result<()> {
+    let found = crate::actions::search::search(ctx, scope, query, local)?;
+    for note in &found.notes {
+        term::warn(note);
     }
-    for hit in hits {
+    if found.hits.is_empty() {
+        term::info(&format!("No {} found", scope.label()));
+    }
+    for hit in found.hits.iter().rev() {
+        let tag = if hit.tag.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", paint(&hit.tag, Tone::Dim))
+        };
         println!(
-            "{} {}",
+            "{} {}{tag}",
             paint(&hit.attr, Tone::Bold),
             paint(&hit.version, Tone::Green)
         );
         if !hit.description.is_empty() {
             println!("    {}", hit.description);
+        }
+        for line in &hit.extra {
+            println!("    {}", paint(line, Tone::Dim));
         }
     }
     Ok(())
@@ -805,7 +849,6 @@ fn hosts(ctx: &FlakeContext) {
 
 /// Open the configured editor on a path inside the flake.
 pub fn edit(ctx: &FlakeContext, config: &Config, file: Option<&str>) -> Result<()> {
-    require_local(ctx, "edit")?;
     let path = match file {
         Some(file) => ctx.flake_dir.join(file),
         None => ctx.flake_dir.join("flake.nix"),
@@ -870,7 +913,11 @@ pub fn run(cli: Cli, config: &Config) -> Result<()> {
         Command::Generations => generations(&ctx),
         Command::Rollback { generation, yes } => rollback(&ctx, *generation, *yes),
         Command::Clean(args) => clean(config, args),
-        Command::Search(query) => search(&ctx, query),
+        Command::Search {
+            query,
+            scope,
+            local,
+        } => search(&ctx, query, *scope, *local),
         Command::Hosts => {
             hosts(&ctx);
             Ok(())
@@ -991,5 +1038,42 @@ mod tests {
         assert_eq!(cli.overrides.flake.as_deref(), Some("/etc/nixos#box"));
         assert!(cli.overrides.home);
         assert_eq!(cli.command, Command::Generations);
+    }
+    #[test]
+    fn nix_arguments_pass_through() {
+        let cli = parse_str("switch --show-trace -L -- --option cores 4").unwrap();
+        assert_eq!(
+            cli.overrides.nix_args,
+            vec!["--show-trace", "-L", "--option", "cores", "4"]
+        );
+        assert!(matches!(cli.command, Command::Rebuild(_)));
+    }
+
+    #[test]
+    fn search_scopes() {
+        assert_eq!(
+            parse_str("search ripgrep").unwrap().command,
+            Command::Search {
+                query: "ripgrep".to_string(),
+                scope: Scope::Packages,
+                local: false
+            }
+        );
+        assert_eq!(
+            parse_str("option fish enable").unwrap().command,
+            Command::Search {
+                query: "fish enable".to_string(),
+                scope: Scope::Options,
+                local: false
+            }
+        );
+        assert_eq!(
+            parse_str("search -o --local x").unwrap().command,
+            Command::Search {
+                query: "x".to_string(),
+                scope: Scope::Options,
+                local: true
+            }
+        );
     }
 }

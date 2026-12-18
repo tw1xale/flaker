@@ -8,7 +8,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use std::sync::OnceLock;
 
@@ -123,7 +123,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
     .areas(area);
     draw_header(frame, header, app);
 
-    let list_width = (body.width / 3).clamp(24, 48);
+    // Cards carry sentences; the other lists are short names.
+    let list_width = match app.section {
+        Section::Home => (body.width / 2).clamp(28, 64),
+        _ => (body.width / 3).clamp(24, 48),
+    };
     let [sections, items, details] = Layout::horizontal([
         Constraint::Length(20),
         Constraint::Length(list_width),
@@ -144,8 +148,14 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let mut spans = vec![
         Span::styled(" ❄ flaker ", style::chip().patch(style::accent())),
         Span::raw(" "),
-        Span::styled(app.ctx.target.display(), style::bold()),
+        Span::styled(app.info.host.clone(), style::bold()),
     ];
+    if app.targets.len() > 1 || app.ctx.target.kind == crate::actions::TargetKind::Home {
+        spans.push(Span::styled(
+            format!(" ({})", app.ctx.target.display()),
+            style::muted(),
+        ));
+    }
     let separator = || Span::styled("  ·  ", style::muted());
     if app.ctx.target.kind == crate::actions::TargetKind::Nixos {
         spans.push(separator());
@@ -155,8 +165,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         )));
         if let Some(version) = &app.info.nixos_version {
             spans.push(separator());
+            // 26.11.20261217.d33083e → NixOS 26.11
+            let release: Vec<&str> = version.split('.').take(2).collect();
             spans.push(Span::styled(
-                version.chars().take(16).collect::<String>(),
+                format!("NixOS {}", release.join(".")),
                 style::muted(),
             ));
         }
@@ -181,9 +193,6 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             spans.push(Span::styled("  ✓ clean", style::good()));
         }
-    } else if app.ctx.is_remote {
-        spans.push(separator());
-        spans.push(Span::styled("remote flake (read-only)", style::warn()));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -249,26 +258,45 @@ fn draw_sections(frame: &mut Frame, area: Rect, app: &App) {
 
 fn item_lines(app: &App) -> Vec<ListItem<'static>> {
     match app.section {
-        Section::Overview => app
-            .targets
+        Section::Home => app
+            .cards
             .iter()
-            .map(|target| {
-                let active = *target == app.ctx.target;
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        if active { "● " } else { "○ " },
-                        if active {
-                            style::good()
-                        } else {
-                            style::muted()
-                        },
-                    ),
-                    Span::styled(format!("{:<6}", target.kind.label()), style::muted()),
-                    Span::raw(target.name.clone()),
-                ]))
+            .map(|card| {
+                let tone = detail::tone_style(card.tone);
+                let marker = match card.tone {
+                    crate::dashboard::Tone::Good => "✓",
+                    crate::dashboard::Tone::Warn => "!",
+                    crate::dashboard::Tone::Bad => "✗",
+                    crate::dashboard::Tone::Info => "•",
+                };
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(format!(" {marker} "), tone.add_modifier(Modifier::BOLD)),
+                        Span::styled(card.title.clone(), style::bold()),
+                    ]),
+                    Line::styled(format!("   {}", card.note), style::muted()),
+                    Line::raw(""),
+                ])
             })
             .collect(),
-        Section::Inputs => app
+        Section::Software => app
+            .packages
+            .iter()
+            .map(|package| {
+                let mut spans = vec![
+                    Span::raw(format!(" {}", package.name)),
+                    Span::styled(
+                        format!(" {}", package.version.clone().unwrap_or_default()),
+                        style::muted(),
+                    ),
+                ];
+                if package.origin == crate::dashboard::Origin::Home {
+                    spans.push(Span::styled("  home", style::special()));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect(),
+        Section::Updates => app
             .inputs
             .iter()
             .map(|(name, input)| {
@@ -294,7 +322,7 @@ fn item_lines(app: &App) -> Vec<ListItem<'static>> {
                 ]))
             })
             .collect(),
-        Section::Generations => app
+        Section::History => app
             .generations
             .iter()
             .map(|generation| {
@@ -305,10 +333,14 @@ fn item_lines(app: &App) -> Vec<ListItem<'static>> {
                 } else {
                     ("  ", Style::new())
                 };
-                let linked = app
-                    .journal_entry(generation)
+                let entry = app.journal_entry(generation);
+                let linked = entry
                     .and_then(|e| e.commit.as_ref())
-                    .map(|c| c.chars().take(7).collect::<String>())
+                    .map(|c| {
+                        app.commit_subject(c)
+                            .map_or_else(|| c.chars().take(7).collect::<String>(), str::to_string)
+                    })
+                    .or_else(|| entry.map(|e| e.summary.clone()))
                     .unwrap_or_default();
                 let age = generation
                     .created
@@ -318,7 +350,7 @@ fn item_lines(app: &App) -> Vec<ListItem<'static>> {
                     Span::styled(marker, marker_style),
                     Span::styled(format!("{:>4}", generation.number), style::bold()),
                     Span::styled(format!(" {age:>4} "), style::muted()),
-                    Span::styled(linked, style::warn()),
+                    Span::raw(linked),
                 ]))
             })
             .collect(),
@@ -342,27 +374,14 @@ fn item_lines(app: &App) -> Vec<ListItem<'static>> {
                 ]))
             })
             .collect(),
-        Section::History => app
-            .commits
-            .iter()
-            .map(|(hash, subject, time)| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(hash.chars().take(7).collect::<String>(), style::warn()),
-                    Span::styled(
-                        format!(" {:>3} ", crate::timefmt::age(*time)),
-                        style::muted(),
-                    ),
-                    Span::raw(subject.clone()),
-                ]))
-            })
-            .collect(),
     }
 }
 
 fn draw_items(frame: &mut Frame, area: Rect, app: &App) {
     let title = match app.section {
-        Section::Overview => "Configurations".to_string(),
-        Section::Inputs if !app.marked.is_empty() => {
+        Section::Home => "This computer".to_string(),
+        Section::Software => format!("Software · {}", app.packages.len()),
+        Section::Updates if !app.marked.is_empty() => {
             format!("Inputs · {} marked", app.marked.len())
         }
         section => section.title().to_string(),
@@ -382,7 +401,8 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &App) {
         let inner = block("", true).inner(area);
         let text = match app.section {
             Section::Changes => "Working tree is clean",
-            Section::Generations => "No generations found",
+            Section::History => "No generations found",
+            Section::Software => "No packages found",
             _ => "Nothing here",
         };
         frame.render_widget(
@@ -396,6 +416,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
     let title = detail::title(app);
     let paragraph = Paragraph::new(app.detail.clone())
         .block(block(&title, false))
+        .wrap(Wrap { trim: false })
         .scroll((clamp_u16(app.detail_scroll), 0));
     frame.render_widget(paragraph, area);
 }
@@ -403,26 +424,33 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
 /// Key hints relevant to the selected section.
 pub fn action_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     let mut hints: Vec<(&str, &str)> = match app.section {
-        Section::Overview => vec![("⏎", "use target")],
-        Section::Inputs => vec![("␣", "mark"), ("u", "update"), ("U", "update+switch")],
-        Section::Generations => vec![("⏎", "diff"), ("a", "activate"), ("o", "rebuild commit")],
+        Section::Home => app
+            .selected_card()
+            .filter(|card| !card.action_label.is_empty())
+            .map(|card| vec![("⏎", card.action_label)])
+            .unwrap_or_default(),
+        Section::Updates => vec![("␣", "mark"), ("u", "update"), ("U", "update+apply")],
+        Section::Software => vec![("/", "find software"), ("e", "edit config")],
+        Section::History => vec![
+            ("⏎", "compare"),
+            ("a", "go back to it"),
+            ("o", "rebuild its commit"),
+        ],
         Section::Changes => vec![("⏎", "edit"), ("c", "commit")],
-        Section::History => vec![("⏎", "build+diff"), ("o", "switch to commit")],
     };
-    hints.extend([
-        ("s", "switch"),
-        ("b", "boot"),
-        ("t", "test"),
-        ("B", "build"),
-    ]);
-    if app.section != Section::Inputs {
+    hints.push(("s", "apply"));
+    if app.section != Section::Updates {
         hints.push(("u", "update"));
     }
-    hints.extend([("x", "clean"), ("/", "search")]);
+    hints.extend([("t", "try"), ("b", "on boot")]);
+    if app.section != Section::Software {
+        hints.push(("/", "find"));
+    }
+    hints.extend([("x", "clean"), ("!", "doctor")]);
     if app.repo.is_some() {
         hints.push(("g", "git"));
     }
-    hints.extend([("?", "help"), ("q", "quit")]);
+    hints.extend([("?", "keys"), ("q", "quit")]);
     hints
 }
 

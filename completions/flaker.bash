@@ -3,8 +3,8 @@ _flaker() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="switch boot test build update diff gens rollback clean search hosts doctor git edit"
-    opts="-f --flake -H --host --home -h --help -V --version"
+    commands="switch boot test build update diff gens rollback clean search option hosts doctor git edit"
+    opts="-f --flake -H --host --home -h --help -V --version --show-trace --impure --offline -L --print-build-logs"
 
     case "${prev}" in
         -f|--flake) COMPREPLY=( $(compgen -d -- "${cur}") ); return 0 ;;
@@ -20,6 +20,7 @@ _flaker() {
             opts="${opts} -u --update -i --input -r --rev -y --yes -m --message --commit -n --no-commit --push --no-push" ;;
         update) opts="${opts} -y --yes -m --message --commit -n --no-commit --push --no-push" ;;
         rollback) opts="${opts} -y --yes" ;;
+        search|option) opts="${opts} -o --options --local" ;;
         clean) opts="${opts} -k --keep -K --keep-since --gcroots --no-gcroots --optimise --no-home -n --dry-run -y --yes" ;;
         edit) COMPREPLY=( $(compgen -f -- "${cur}") ); return 0 ;;
         "") opts="${commands} ${opts}" ;;

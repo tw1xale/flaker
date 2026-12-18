@@ -5,25 +5,28 @@ use super::style;
 use crate::actions::lock::LockedInput;
 use crate::actions::{TargetKind, git};
 use crate::app::{App, Section};
+use crate::dashboard::{Origin, Tone};
 use crate::timefmt;
 
 pub fn title(app: &App) -> String {
     match app.section {
-        Section::Overview => "System".to_string(),
-        Section::Inputs => app
+        Section::Home => app
+            .selected_card()
+            .map_or_else(|| "Home".to_string(), |card| card.title.clone()),
+        Section::Updates => app
             .inputs
-            .get(app.cursor(Section::Inputs))
+            .get(app.cursor(Section::Updates))
             .map_or_else(|| "Input".to_string(), |(name, _)| name.clone()),
-        Section::Generations => app.selected_generation().map_or_else(
+        Section::Software => app
+            .selected_package()
+            .map_or_else(|| "Package".to_string(), |p| p.name.clone()),
+        Section::History => app.selected_generation().map_or_else(
             || "Generation".to_string(),
             |g| format!("Generation {}", g.number),
         ),
         Section::Changes => app
             .selected_change()
             .map_or_else(|| "Diff".to_string(), |c| c.path.clone()),
-        Section::History => app
-            .selected_commit()
-            .map_or_else(|| "Commit".to_string(), |c| c.0.chars().take(10).collect()),
     }
 }
 
@@ -66,104 +69,78 @@ pub fn diff_lines(text: &str) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn overview(app: &App) -> Vec<Line<'static>> {
-    let ctx = &app.ctx;
+pub fn tone_style(tone: Tone) -> ratatui::style::Style {
+    match tone {
+        Tone::Good => style::good(),
+        Tone::Warn => style::warn(),
+        Tone::Bad => style::bad(),
+        Tone::Info => style::info(),
+    }
+}
+
+fn card_detail(app: &App) -> Vec<Line<'static>> {
+    let Some(card) = app.selected_card() else {
+        return Vec::new();
+    };
     let mut lines = vec![
         Line::raw(""),
-        heading("Machine"),
-        field("host", app.info.host.clone()),
-        field("user", app.info.user.clone()),
-    ];
-    if let Some(version) = &app.info.nixos_version {
-        lines.push(field("NixOS", version.clone()));
-    }
-    if let Some(kernel) = &app.info.kernel {
-        lines.push(field("kernel", kernel.clone()));
-    }
-    lines.push(field(
-        "generation",
-        crate::actions::nix::get_system_generation(),
-    ));
-    lines.push(Line::raw(""));
-    lines.push(heading("Flake"));
-    lines.push(field("reference", ctx.flake_ref.clone()));
-    lines.push(field("target", ctx.target.display()));
-    lines.push(field(
-        "outputs",
-        format!(
-            "{} system, {} home",
-            ctx.nixos_hosts.len(),
-            ctx.home_configs.len()
+        Line::styled(
+            format!(" {}", card.title),
+            tone_style(card.tone).add_modifier(ratatui::style::Modifier::BOLD),
         ),
-    ));
-    if ctx.needs_sudo {
-        lines.push(field("access", "root-owned (sudo for writes)"));
-    }
-
-    if let Some(repo) = &app.repo {
+        Line::styled(format!(" {}", card.note), style::muted()),
+        Line::raw(""),
+    ];
+    lines.extend(card.detail.iter().map(|line| Line::raw(format!(" {line}"))));
+    if !card.action_label.is_empty() {
         lines.push(Line::raw(""));
-        lines.push(heading("Git"));
-        lines.push(field(
-            "branch",
-            repo.branch
-                .clone()
-                .unwrap_or_else(|| "detached HEAD".to_string()),
-        ));
-        if let Some(upstream) = &repo.upstream {
-            lines.push(field(
-                "upstream",
-                format!("{upstream}  ↑{} ↓{}", repo.ahead, repo.behind),
-            ));
-        }
-        lines.push(field("changes", repo.changes.len().to_string()));
-        if let Some((hash, subject, time)) = app.commits.first() {
-            lines.push(field(
-                "last commit",
-                format!(
-                    "{} {subject} ({})",
-                    hash.chars().take(7).collect::<String>(),
-                    timefmt::age(*time)
-                ),
-            ));
-        }
+        lines.push(Line::from(vec![
+            Span::styled(" ⏎ ", style::chip()),
+            Span::raw(format!(" {}", card.action_label)),
+        ]));
     }
+    lines
+}
 
-    let last = app
-        .journal
-        .values()
-        .filter(|e| e.target == ctx.target.display())
-        .max_by_key(|e| e.time);
-    if let Some(entry) = last {
+fn package_detail(app: &App) -> Vec<Line<'static>> {
+    let Some(package) = app.selected_package() else {
+        return vec![Line::styled(" No packages found", style::muted())];
+    };
+    let mut lines = vec![
+        Line::raw(""),
+        field(
+            "version",
+            package.version.clone().unwrap_or_else(|| "—".to_string()),
+        ),
+        field(
+            "from",
+            match package.origin {
+                Origin::System => "environment.systemPackages",
+                Origin::Home => "Home Manager (home.packages)",
+            },
+        ),
+        field("store path", package.path.display().to_string()),
+    ];
+    if !package.outputs.is_empty() {
+        lines.push(field("also", package.outputs.join(", ")));
+    }
+    let programs = package.programs();
+    if !programs.is_empty() {
         lines.push(Line::raw(""));
-        lines.push(heading("Last activation by Flaker"));
-        lines.push(field(
-            "when",
-            format!(
-                "{} ({} ago)",
-                timefmt::date_time(entry.time),
-                timefmt::age(entry.time)
-            ),
-        ));
-        lines.push(field("mode", entry.mode.clone()));
-        if let Some(commit) = &entry.commit {
-            let dirty = if entry.dirty {
-                " + uncommitted changes"
-            } else {
-                ""
-            };
-            lines.push(field(
-                "built from",
-                format!("{}{dirty}", commit.chars().take(10).collect::<String>()),
+        lines.push(heading("Programs"));
+        for program in programs.iter().take(30) {
+            lines.push(Line::raw(format!("   {program}")));
+        }
+        if programs.len() > 30 {
+            lines.push(Line::styled(
+                format!("   … and {} more", programs.len().saturating_sub(30)),
+                style::muted(),
             ));
         }
-        if !entry.summary.is_empty() {
-            lines.push(field("packages", entry.summary.clone()));
-        }
     }
-
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        " s switch · b boot · t test · B build · u update · x clean · ? all keys",
+        " / finds more software · e edits the configuration",
         style::muted(),
     ));
     lines
@@ -241,10 +218,12 @@ fn generation_detail(app: &App) -> Vec<Line<'static>> {
             lines.push(field("mode", entry.mode.clone()));
             match &entry.commit {
                 Some(commit) => {
-                    let subject = if app.ctx.is_git {
-                        git::subject(&app.ctx.flake_dir, commit).unwrap_or_default()
-                    } else {
-                        String::new()
+                    let subject = match app.commit_subject(commit) {
+                        Some(subject) => subject.to_string(),
+                        None if app.ctx.is_git => {
+                            git::subject(&app.ctx.flake_dir, commit).unwrap_or_default()
+                        }
+                        None => String::new(),
                     };
                     lines.push(field(
                         "commit",
@@ -270,7 +249,7 @@ fn generation_detail(app: &App) -> Vec<Line<'static>> {
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        " ⏎ compare with current · a activate · o rebuild its commit",
+        " ⏎ compare with current · a go back to it · o rebuild its commit",
         style::muted(),
     ));
     lines
@@ -279,12 +258,13 @@ fn generation_detail(app: &App) -> Vec<Line<'static>> {
 /// Detail text of the current selection; may run Git for diffs.
 pub fn lines(app: &App) -> Vec<Line<'static>> {
     match app.section {
-        Section::Overview => overview(app),
-        Section::Inputs => match app.inputs.get(app.cursor(Section::Inputs)) {
+        Section::Home => card_detail(app),
+        Section::Updates => match app.inputs.get(app.cursor(Section::Updates)) {
             Some((name, input)) => input_detail(name, input.as_ref(), app.marked.contains(name)),
             None => vec![Line::styled(" No inputs", style::muted())],
         },
-        Section::Generations => {
+        Section::Software => package_detail(app),
+        Section::History => {
             if app.ctx.target.kind == TargetKind::Home && app.generations.is_empty() {
                 vec![Line::styled(
                     " No Home Manager generations yet",
@@ -303,13 +283,6 @@ pub fn lines(app: &App) -> Vec<Line<'static>> {
                 Err(error) => vec![Line::styled(format!(" {error:#}"), style::bad())],
             },
             None => vec![Line::styled(" Working tree is clean", style::muted())],
-        },
-        Section::History => match app.selected_commit() {
-            Some((hash, _, _)) => match git::show_commit(&app.ctx.flake_dir, hash) {
-                Ok(text) => diff_lines(&text),
-                Err(error) => vec![Line::styled(format!(" {error:#}"), style::bad())],
-            },
-            None => vec![Line::styled(" No commits yet", style::muted())],
         },
     }
 }

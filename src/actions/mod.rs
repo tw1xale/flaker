@@ -3,10 +3,11 @@ pub mod git;
 pub mod lock;
 pub mod nix;
 mod nix_syntax;
+pub mod search;
 
 pub use nix_syntax::attribute_names as parse_nix_attribute_names;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::{Hide, Show},
     event, execute,
@@ -82,16 +83,17 @@ impl Target {
 /// Context and configuration of the active flake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlakeContext {
-    /// Local checkout; for a remote flake this is only the working directory.
+    /// The local checkout of the configuration.
     pub flake_dir: PathBuf,
     /// Flake reference without the `#` selector, e.g. `/etc/nixos` or `github:me/cfg`.
     pub flake_ref: String,
-    pub is_remote: bool,
     pub nixos_hosts: Vec<String>,
     pub home_configs: Vec<String>,
     pub target: Target,
     pub is_git: bool,
     pub needs_sudo: bool,
+    /// Extra arguments for nix builds: `general.nix_args`, then the command line.
+    pub nix_args: Vec<String>,
 }
 
 /// Command line selections that take precedence over the configuration file.
@@ -100,6 +102,8 @@ pub struct Overrides {
     pub flake: Option<String>,
     pub host: Option<String>,
     pub home: bool,
+    /// Arguments after `--` and flags such as `--show-trace`, passed to nix.
+    pub nix_args: Vec<String>,
 }
 
 /// Quote an attribute name for an installable unless it is a plain identifier.
@@ -127,10 +131,8 @@ impl FlakeContext {
     /// Flake reference for a committed revision, or the working tree when `rev` is None.
     pub fn flake_ref_at(&self, rev: Option<&str>) -> String {
         match rev {
-            Some(rev) if !self.is_remote => {
-                format!("git+file://{}?rev={rev}", self.flake_dir.display())
-            }
-            _ => self.flake_ref.clone(),
+            Some(rev) => format!("git+file://{}?rev={rev}", self.flake_dir.display()),
+            None => self.flake_ref.clone(),
         }
     }
 
@@ -154,11 +156,6 @@ impl FlakeContext {
             targets.insert(0, self.target.clone());
         }
         targets
-    }
-
-    /// Local, mutable checkouts can be updated and committed; remote references cannot.
-    pub fn can_modify(&self) -> bool {
-        !self.is_remote
     }
 }
 
@@ -387,7 +384,7 @@ pub fn pick_home(configs: &[String]) -> Option<String> {
         })
 }
 
-/// Remote targets have no local worktree to update, commit or reset.
+/// References such as `github:me/cfg` that name no checkout on this machine.
 pub fn is_remote_target(target: &str) -> bool {
     let reference = target
         .split_once('#')
@@ -423,6 +420,8 @@ fn non_empty(value: &str) -> Option<String> {
 ///
 /// Precedence: command line, `FLAKER_TARGET`/`FLAKER_DIR`, then the configuration file.
 pub fn detect_flake_context_with(config: &Config, overrides: &Overrides) -> Result<FlakeContext> {
+    let mut nix_args = config.general.nix_args.clone();
+    nix_args.extend(overrides.nix_args.iter().cloned());
     let explicit = overrides
         .flake
         .clone()
@@ -445,26 +444,10 @@ pub fn detect_flake_context_with(config: &Config, overrides: &Overrides) -> Resu
     if let Some(reference) = reference.as_deref()
         && is_remote_target(reference)
     {
-        let name = selector.unwrap_or_else(|| pick_host(&[]));
-        let target = if overrides.home {
-            Target::home(&name)
-        } else {
-            Target::nixos(&name)
-        };
-        let (nixos_hosts, home_configs) = match target.kind {
-            TargetKind::Nixos => (vec![name], Vec::new()),
-            TargetKind::Home => (Vec::new(), vec![name]),
-        };
-        return Ok(FlakeContext {
-            flake_dir: std::env::current_dir()?,
-            flake_ref: reference.to_string(),
-            is_remote: true,
-            nixos_hosts,
-            home_configs,
-            target,
-            is_git: false,
-            needs_sudo: false,
-        });
+        bail!(
+            "Flaker manages the configuration checked out on this machine; \
+             clone {reference} and pass its directory"
+        );
     }
 
     let dir = match reference.as_deref() {
@@ -493,10 +476,10 @@ pub fn detect_flake_context_with(config: &Config, overrides: &Overrides) -> Resu
         needs_sudo: check_needs_sudo(&dir),
         flake_ref: dir.display().to_string(),
         flake_dir: dir,
-        is_remote: false,
         nixos_hosts,
         home_configs,
         target,
+        nix_args,
     })
 }
 
@@ -837,10 +820,10 @@ mod tests {
         let ctx = FlakeContext {
             flake_dir: PathBuf::from("/etc/nixos"),
             flake_ref: "/etc/nixos".to_string(),
-            is_remote: false,
             nixos_hosts: vec!["box".to_string()],
             home_configs: vec!["me@box".to_string()],
             target: Target::nixos("box"),
+            nix_args: Vec::new(),
             is_git: true,
             needs_sudo: false,
         };
@@ -921,17 +904,12 @@ mod tests {
     }
 
     #[test]
-    fn remote_flake_is_not_modifiable() {
+    fn remote_flakes_are_refused() {
         let overrides = Overrides {
             flake: Some("github:me/cfg#box".to_string()),
             ..Overrides::default()
         };
-        let context = detect_flake_context_with(&Config::default(), &overrides).unwrap();
-        assert!(context.is_remote && !context.can_modify());
-        assert_eq!(context.flake_target(), "github:me/cfg#box");
-        assert_eq!(
-            context.installable(&context.target, Some("abc")),
-            "github:me/cfg#nixosConfigurations.box.config.system.build.toplevel"
-        );
+        let error = detect_flake_context_with(&Config::default(), &overrides).unwrap_err();
+        assert!(format!("{error}").contains("clone github:me/cfg"));
     }
 }

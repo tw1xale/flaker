@@ -46,6 +46,75 @@ pub fn compare(before: &Path, after: &Path, target: &Target) -> Result<SystemClo
 }
 
 /// Build a target and compare it with what is in use now.
+/// Show what a build downloads and compiles, as configured by `general.cache_check`.
+///
+/// Returns false when packages would be compiled locally and the user declines.
+pub fn check_cache(
+    ctx: &FlakeContext,
+    config: &Config,
+    target: &Target,
+    after_update: bool,
+    yes: bool,
+) -> Result<bool> {
+    use crate::config::CacheCheck;
+    use crate::term::{Tone, paint};
+    let wanted = match config.general.cache_check {
+        CacheCheck::Always => true,
+        CacheCheck::Update => after_update,
+        CacheCheck::Never => false,
+    };
+    if !wanted {
+        return Ok(true);
+    }
+    let plan = match nix::dry_run(ctx, target, None) {
+        Ok(plan) => plan,
+        // The real build reports evaluation errors with full output.
+        Err(error) => {
+            crate::term::warn(&format!("{error:#}"));
+            return Ok(true);
+        }
+    };
+    let packages = plan.packages();
+    if plan.build.is_empty() && plan.fetch_count == 0 {
+        crate::term::info("Everything is already in the store");
+        return Ok(true);
+    }
+    println!("{}", paint("Binary cache", Tone::Bold));
+    if plan.fetch_count > 0 {
+        println!(
+            "  download {} path(s){}",
+            plan.fetch_count,
+            plan.fetch_size
+                .as_ref()
+                .map(|size| format!(", {size}"))
+                .unwrap_or_default()
+        );
+    }
+    println!(
+        "  build {} derivation(s), {} of them packages",
+        plan.build.len(),
+        packages.len()
+    );
+    for name in packages.iter().take(15) {
+        println!("    {} {name}", paint("⚙", Tone::Yellow));
+    }
+    if packages.len() > 15 {
+        println!("    … and {} more", packages.len().saturating_sub(15));
+    }
+    println!();
+    if packages.is_empty() || yes {
+        return Ok(true);
+    }
+    crate::term::confirm(
+        &format!(
+            "{} package(s) are not in the cache and compile here. Build anyway?",
+            packages.len()
+        ),
+        true,
+        None,
+    )
+}
+
 pub fn build(
     ctx: &FlakeContext,
     config: &Config,
@@ -190,7 +259,7 @@ pub enum CommitScope {
 
 /// Files the commit would include, for showing before asking.
 pub fn commit_files(ctx: &FlakeContext, scope: CommitScope) -> Result<Vec<String>> {
-    if !ctx.is_git || !ctx.can_modify() {
+    if !ctx.is_git {
         return Ok(Vec::new());
     }
     let status = git::status(&ctx.flake_dir)?;
@@ -251,7 +320,7 @@ pub fn fetch_status(ctx: &FlakeContext) -> Result<git::RepoStatus> {
 
 /// New files Nix will not see because Git does not track them.
 pub fn untracked_files(ctx: &FlakeContext) -> Vec<String> {
-    if !ctx.is_git || !ctx.can_modify() {
+    if !ctx.is_git {
         return Vec::new();
     }
     git::status(&ctx.flake_dir)
@@ -261,7 +330,7 @@ pub fn untracked_files(ctx: &FlakeContext) -> Vec<String> {
 
 /// Whether a commit question makes sense now.
 pub fn has_changes(ctx: &FlakeContext) -> bool {
-    ctx.is_git && ctx.can_modify() && git::has_uncommitted_changes(&ctx.flake_dir).unwrap_or(false)
+    ctx.is_git && git::has_uncommitted_changes(&ctx.flake_dir).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -276,6 +345,8 @@ mod tests {
             size_delta: None,
             kind,
             raw: String::new(),
+            because: Vec::new(),
+            roots: None,
         }
     }
 
@@ -300,6 +371,7 @@ mod tests {
             diff: Ok(SystemClosureDiff {
                 items: vec![item("firefox", DiffKind::Updated)],
                 is_identical_closure: false,
+                size: None,
             }),
             lock_changes: Vec::new(),
         };

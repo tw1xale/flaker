@@ -1,3 +1,24 @@
+# ❄️ Flaker v0.4.0
+
+Flaker now focuses on the NixOS desktop it runs on.
+
+### New
+- **Home screen:** cards for what this computer needs — failed services, a pending reboot, configuration changes not yet applied, how old nixpkgs is, free space and generations — each with one action on `⏎`.
+- **Software:** installed programs from `environment.systemPackages` and Home Manager, with versions, extra outputs and the programs they provide.
+- **History:** generations show the commit subject or the package changes that built them.
+- Friendlier actions: `s` apply, `t` try until reboot, `b` apply on next boot.
+- **Arguments for nix:** `--show-trace`, `--impure`, `--offline` and `-L` are passed to builds, and so is everything after `--` (`flaker switch -- --option cores 4`). `general.nix_args` sets defaults.
+- **Option search:** `flaker option <query>` (or `search -o`, `tab` in the TUI search) finds NixOS options on search.nixos.org and the options of the Home Manager revision the flake has locked, with type, default, example and declaration.
+- **Faster package search** on search.nixos.org for the channel the flake follows, with programs, homepage and license; `--local` and network failures fall back to `nix search` on the locked nixpkgs.
+- **Binary cache check:** after an update (`general.cache_check = "update"`, or `"always"`) a dry run shows what is downloaded and which packages compile locally, and asks before compiling.
+- **Closure size and rebuild causes:** reviews show the closure size before → after, and each rebuilt package lists the dependencies that changed.
+
+### Removed
+- Remote flake references (`github:me/config`): Flaker works on a checkout on this machine and says so when given a remote reference.
+- The raw commit log section; lazygit (`g`) covers it. A generation's commit can still be rebuilt or compared.
+
+---
+
 # ❄️ Flaker v0.3.1
 
 ### New

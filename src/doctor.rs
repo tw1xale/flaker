@@ -339,7 +339,8 @@ fn home_links_check() -> Option<Check> {
     Some(check)
 }
 
-fn failed_units_check() -> Check {
+/// Failed systemd units: (system, user).
+pub fn failed_units() -> (Vec<String>, Vec<String>) {
     let list = |user: bool| -> Vec<String> {
         let mut cmd = Command::new("systemctl");
         if user {
@@ -355,8 +356,11 @@ fn failed_units_check() -> Check {
             })
             .unwrap_or_default()
     };
-    let system = list(false);
-    let user = list(true);
+    (list(false), list(true))
+}
+
+fn failed_units_check() -> Check {
+    let (system, user) = failed_units();
     if system.is_empty() && user.is_empty() {
         return Check::ok("No failed systemd units");
     }
@@ -375,18 +379,27 @@ fn failed_units_check() -> Check {
     check
 }
 
-fn reboot_check() -> Option<Check> {
+/// Boot parts of the active configuration that differ from the booted one;
+/// None when the boot state is unknown.
+pub fn reboot_parts() -> Option<Vec<&'static str>> {
     let booted = Path::new("/run/booted-system");
     let current = Path::new("/run/current-system");
     if !booted.exists() {
         return None;
     }
-    let changed: Vec<&str> = ["kernel", "initrd", "kernel-modules"]
-        .into_iter()
-        .filter(|part| {
-            fs::canonicalize(booted.join(part)).ok() != fs::canonicalize(current.join(part)).ok()
-        })
-        .collect();
+    Some(
+        ["kernel", "initrd", "kernel-modules"]
+            .into_iter()
+            .filter(|part| {
+                fs::canonicalize(booted.join(part)).ok()
+                    != fs::canonicalize(current.join(part)).ok()
+            })
+            .collect(),
+    )
+}
+
+fn reboot_check() -> Option<Check> {
+    let changed = reboot_parts()?;
     Some(if changed.is_empty() {
         Check::ok("The running kernel matches the active configuration")
     } else {
@@ -405,19 +418,30 @@ pub fn parse_df(output: &str) -> Option<(u64, u64)> {
     Some((available, total))
 }
 
-fn gib(bytes: u64) -> String {
+pub fn gib(bytes: u64) -> String {
     let tenths = bytes / (1024 * 1024 * 1024 / 10);
     format!("{}.{} GiB", tenths / 10, tenths % 10)
 }
 
-fn disk_check() -> Option<Check> {
-    let (available, total) = parse_df(&stdout_of(Command::new("df").args([
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Available and total bytes on the file system holding the store.
+pub fn disk() -> Option<(u64, u64)> {
+    parse_df(&stdout_of(Command::new("df").args([
         "-P",
         "-B1",
         "/nix/store",
-    ]))?)?;
-    const GIB: u64 = 1024 * 1024 * 1024;
-    let low = available < 5 * GIB || available < total / 10;
+    ]))?)
+}
+
+/// Free space is short: under 5 GiB or under a tenth of the disk.
+pub const fn space_is_low(available: u64, total: u64) -> bool {
+    available < 5 * GIB || available < total / 10
+}
+
+fn disk_check() -> Option<Check> {
+    let (available, total) = disk()?;
+    let low = space_is_low(available, total);
     let text = format!("{} free on /nix of {}", gib(available), gib(total));
     Some(match (available < GIB, low) {
         (true, _) => Check::fail(text).with("Builds will fail; run `flaker clean`."),

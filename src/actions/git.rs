@@ -455,22 +455,6 @@ pub fn diff_file(dir: &Path, change: &FileChange) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Diff of the commit itself, for the history view.
-pub fn show_commit(dir: &Path, rev: &str) -> Result<String> {
-    let output = checked_output(
-        dir,
-        &[
-            "show",
-            "--no-color",
-            "--stat",
-            "--patch",
-            "--end-of-options",
-            rev,
-        ],
-    )?;
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

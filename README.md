@@ -13,19 +13,26 @@
 
 ---
 
-Flaker is a terminal tool for NixOS flakes, in the spirit of `nh`, with an
-interactive interface and Git that stays out of the way until you want it.
+Flaker manages the NixOS desktop it runs on: what needs attention, updates,
+installed software, history and your configuration, in one terminal screen —
+with Git that stays out of the way until you want it.
 
 ```text
- ❄ flaker  nixos:home  ·  gen 908  ·  26.11.20261215.1  ·   main  ● 2 changed
-                   │╭ Generations ───────────────╮╭ Generation 908 ───────────────────────────╮
-  1 Overview     1 ││●  908  37m  d542474         ││ state       current, booted               │
-  2 Inputs       6 ││   907  42m  c4a3945         ││ created     2026-12-17 11:52 UTC (37m ago)│
-▌ 3 Generations 10 ││   906  53m                  ││ NixOS       26.11.20261215.1a16474        │
-  4 Changes      2 ││◌  904   1h                  ││ commit      d542474 telegram from unstable│
-  5 History    200 ││   903   1h                  ││                                           │
-                   │╰─────────────────────────────╯╰───────────────────────────────────────────╯
- ⏎  diff  a  activate  o  rebuild commit  s  switch  b  boot  t  test  B  build  u  update  x  clean
+ ❄ flaker  linux  ·  gen 911  ·  NixOS 26.11  ·   master  ● 1 changed
+                   │╭ This computer ─────────────────────────────╮╭ nixpkgs is 3 days old ──────────╮
+▌ 1 Home         4 ││ • linux · NixOS 26.11                      ││                                 │
+  2 Updates      6 ││   generation 911, applied 1h ago           ││ nixpkgs              3 days     │
+  3 Software   174 ││                                            ││ home-manager         5 days     │
+  4 History      4 ││ ! 1 changed file(s) in the configuration   ││ flaker               1 day      │
+  5 Changes      1 ││   s applies them; c commits                ││                                 │
+                   ││                                            ││ ⏎  update                       │
+  /etc/nixos       ││ ✓ nixpkgs is 3 days old                    ││                                 │
+                   ││   u updates everything, then review…       ││                                 │
+                   ││                                            ││                                 │
+                   ││ ✓ 599.3 GiB free                           ││                                 │
+                   ││   4 generation(s)                          ││                                 │
+                   │╰────────────────────────────────────────────╯╰─────────────────────────────────╯
+ ⏎  update  s  apply  t  try  b  on boot  /  find  x  clean  !  doctor  g  git  ?  keys  q  quit
 ```
 
 ## Highlights
@@ -52,7 +59,16 @@ interactive interface and Git that stays out of the way until you want it.
 - **Cleanup like nh.** Keep the newest *N* generations and anything younger than
   an age, optionally remove stale `result`/`.direnv` GC roots, collect garbage,
   refresh boot entries, deduplicate the store.
-- **Search** the nixpkgs revision your flake has locked.
+- **Search packages and options.** Packages and NixOS options come from
+  search.nixos.org for the channel your flake follows (`--local` uses `nix search`
+  on the locked nixpkgs); Home Manager options come from the Home Manager revision
+  your flake has locked.
+- **Know what a build costs.** After an update Flaker asks Nix what will be
+  downloaded and what compiled locally, and asks before compiling packages that
+  are not in the cache. Reviews show the closure size before → after, and why each
+  rebuilt package was rebuilt (`umbriel  via wlroots-0.20.3, xwayland-26.1.0`).
+- **Diagnosis.** `flaker doctor` checks the setup; failed commands come with
+  hints (GitHub rate limits, Home Manager links into the store, failed units…).
 - **Terminal colors only.** No themes to configure: the interface uses your
   terminal's palette and respects `NO_COLOR`.
 
@@ -65,12 +81,14 @@ flaker build                   build and show what would change
     -u / -i <input>            update all / one input first
     -r <rev>                   build a commit instead of the working tree
     -y, -m <msg>, --commit, -n/--no-commit, --push, --no-push
+    --show-trace --impure --offline -L, or -- <nix args>
 flaker update [input...]       update inputs, show the lock changes
 flaker diff [rev [rev]]        package changes of the tree, a commit, or two commits
 flaker gens                    generations with their commits
 flaker rollback [gen]          activate the previous (or given) generation
 flaker clean [-k N] [-K 7d] [--gcroots] [--optimise] [-n]
-flaker search <query>          search the locked nixpkgs
+flaker search <query>          search packages (--local: offline, -o: options)
+flaker option <query>          search NixOS and Home Manager options
 flaker doctor                  check tools, Git, tokens, Home Manager links, disk
 flaker hosts | git | edit [file]
 
@@ -82,16 +100,21 @@ global: -f/--flake <ref[#name]>  -H/--host <name>  --home
 Three columns: sections on the left, the items of the section in the middle,
 details on the right. The action bar at the bottom shows the keys that apply.
 
-| Section     | Shows                                         | Keys                              |
-|-------------|-----------------------------------------------|-----------------------------------|
-| Overview    | configurations of the flake, system summary   | `⏎` use this configuration        |
-| Inputs      | inputs with their age and locked revision     | `␣` mark, `u` update, `U` + switch |
-| Generations | generations, linked commits                   | `⏎` compare, `a` activate, `o` rebuild its commit |
-| Changes     | working tree changes with diffs (Git only)    | `⏎`/`e` edit, `c` commit          |
-| History     | commits with their diffs (Git only)           | `⏎` build & compare, `o` switch to it |
+| Section  | Shows                                                        | Keys                                  |
+|----------|--------------------------------------------------------------|---------------------------------------|
+| Home     | what this computer needs: failed services, a pending reboot, changes to apply, update age, free space | `⏎` does what the card says |
+| Updates  | flake inputs with their age and locked revision              | `␣` mark, `u` update, `U` update and apply |
+| Software | installed programs, system and Home Manager, with their programs | `/` find more, `e` edit the configuration |
+| History  | generations with the commit and changes that built them      | `⏎` compare, `a` go back to it, `o` rebuild its commit |
+| Changes  | uncommitted edits with diffs (Git only)                      | `⏎`/`e` edit, `c` commit              |
 
-Everywhere: `s` switch, `b` boot, `t` test, `B` build, `x` clean, `/` search, `!` doctor,
-`g` lazygit, `f`/`p`/`P` fetch/pull/push, `1`–`5` or `tab` sections, `?` all keys.
+Everywhere: `s` apply, `t` try until reboot, `b` apply on next boot, `B` build only,
+`x` clean, `/` find software (`tab`: options), `!` doctor, `g` lazygit,
+`f`/`p`/`P` fetch/pull/push, `1`–`5` or `tab` sections, `?` all keys.
+
+Flaker works on the configuration checked out on this machine (`/etc/nixos`,
+`~/nixos`, … or `--flake <dir>`); it builds this host's `nixosConfigurations`
+entry and, when present, your `homeConfigurations`.
 
 ## Installation
 
@@ -138,6 +161,8 @@ flake_dir = ""            # or flake_target = "~/dotfiles#laptop"
 git_client = "lazygit"
 editor = ""               # empty: $VISUAL / $EDITOR
 nom = true                # use nix-output-monitor when installed
+nix_args = []             # e.g. ["--show-trace"]
+cache_check = "update"    # update | always | never
 
 [git]
 commit = "ask"            # ask | always | never
