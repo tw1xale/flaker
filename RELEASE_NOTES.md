@@ -15,6 +15,9 @@ Flaker now focuses on the NixOS desktop it runs on.
 - **Binary cache check:** after an update (`general.cache_check = "update"`, or `"always"`) a dry run shows what is downloaded and which packages compile locally, and asks before compiling.
 - **Closure size and rebuild causes:** reviews show the closure size before → after, and each rebuilt package lists the dependencies that changed.
 
+### Fixed
+- Builds of a root-owned configuration such as `/etc/nixos` run as you: `build`, `diff` and the review before applying no longer ask for the sudo password. Sudo is used only for activation, updates, commits, and when `flake.lock` lacks a declared input.
+
 ### Removed
 - Remote flake references (`github:me/config`): Flaker works on a checkout on this machine and says so when given a remote reference.
 - The raw commit log section; lazygit (`g`) covers it. A generation's commit can still be rebuilt or compared.

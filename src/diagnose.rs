@@ -71,6 +71,14 @@ pub fn hints(output: &str) -> Vec<String> {
         add("The network or DNS is unavailable; check the connection and try again.".to_string());
     }
 
+    if lower.contains("flake.lock") && lower.contains("permission denied") {
+        add(
+            "flake.lock needs new entries, and the configuration directory is not writable \
+             by you. Lock them first with `flaker update` (it uses sudo), then build again."
+                .to_string(),
+        );
+    }
+
     if lower.contains("read-only file system") && lower.contains("home") {
         add(
             "Home Manager cannot write through a link into /nix/store. A directory such as \
@@ -177,6 +185,12 @@ pub fn with_hints(message: String, output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unwritable_lock_points_to_update() {
+        let out = "error: opening file '/etc/nixos/flake.lock': Permission denied";
+        assert!(hints(out).iter().any(|hint| hint.contains("flaker update")));
+    }
 
     #[test]
     fn rate_limit_is_explained() {

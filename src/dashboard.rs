@@ -166,7 +166,8 @@ fn updates(facts: &Facts<'_>, now: i64) -> Card {
     .on_enter("update", CardAction::Update);
     for (input, time) in &dated {
         let days = now.saturating_sub(*time) / DAY;
-        card = card.with(format!("{input:<20} {days} days"));
+        let unit = if days == 1 { "day" } else { "days" };
+        card = card.with(format!("{input:<20} {days} {unit}"));
     }
     card
 }

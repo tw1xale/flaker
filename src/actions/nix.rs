@@ -105,6 +105,18 @@ pub fn nom_program(enabled: bool) -> Option<PathBuf> {
     enabled.then(|| find_program("nom").ok()).flatten()
 }
 
+/// Building runs as the user: the Nix daemon writes the store, so a root-owned
+/// checkout needs sudo only when Nix has to add inputs to `flake.lock`.
+fn build_needs_sudo(ctx: &FlakeContext) -> bool {
+    if !ctx.needs_sudo {
+        return false;
+    }
+    let locked = crate::actions::lock::read_lock(&ctx.flake_dir).unwrap_or_default();
+    crate::actions::lock::declared_inputs(&ctx.flake_dir)
+        .iter()
+        .any(|input| !locked.contains_key(input))
+}
+
 /// Build a target with a single `nix build` and return the resulting store path.
 ///
 /// With `rev`, the configuration is built from that commit; the working tree is untouched.
@@ -115,7 +127,8 @@ pub fn build(
     nom: Option<&Path>,
 ) -> Result<PathBuf> {
     let installable = ctx.installable(target, rev);
-    let mut cmd = make_cmd("nix", &ctx.flake_dir, ctx.needs_sudo);
+    let sudo = build_needs_sudo(ctx);
+    let mut cmd = make_cmd("nix", &ctx.flake_dir, sudo);
     cmd.args(NIX_FEATURES)
         .args(["build", &installable, "--no-link", "--print-out-paths"])
         .args(&ctx.nix_args);
@@ -124,7 +137,7 @@ pub fn build(
     }
     let description = format!(
         "{}nix build {installable}{}{}",
-        sudo_prefix(ctx.needs_sudo),
+        sudo_prefix(sudo),
         extra_args(&ctx.nix_args),
         if nom.is_some() { " |& nom --json" } else { "" }
     );
@@ -292,13 +305,14 @@ pub fn parse_dry_run(output: &str) -> BuildPlan {
 /// Evaluate a target and ask Nix what building it would download and compile.
 pub fn dry_run(ctx: &FlakeContext, target: &Target, rev: Option<&str>) -> Result<BuildPlan> {
     let installable = ctx.installable(target, rev);
-    let mut cmd = make_cmd("nix", &ctx.flake_dir, ctx.needs_sudo);
+    let sudo = build_needs_sudo(ctx);
+    let mut cmd = make_cmd("nix", &ctx.flake_dir, sudo);
     cmd.args(NIX_FEATURES)
         .args(["build", &installable, "--dry-run", "--no-link"])
         .args(&ctx.nix_args);
     crate::term::info(&format!(
         "Checking the binary cache: {}nix build {installable} --dry-run",
-        sudo_prefix(ctx.needs_sudo)
+        sudo_prefix(sudo)
     ));
     let output = cmd
         .stdin(Stdio::inherit())

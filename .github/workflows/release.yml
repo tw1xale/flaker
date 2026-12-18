@@ -46,6 +46,10 @@ jobs:
           tar -czf dist/flaker-x86_64-linux.tar.gz -C dist flaker-x86_64-linux
           cd dist && sha256sum flaker-x86_64-linux flaker-x86_64-linux.tar.gz > SHA256SUMS
 
+      - name: Extract Release Notes
+        # The newest section of RELEASE_NOTES.md, up to the first --- separator.
+        run: awk '/^---$/ { exit } { print }' RELEASE_NOTES.md > dist/NOTES.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -53,4 +57,5 @@ jobs:
             dist/flaker-x86_64-linux.tar.gz
             dist/flaker-x86_64-linux
             dist/SHA256SUMS
+          body_path: dist/NOTES.md
           generate_release_notes: true

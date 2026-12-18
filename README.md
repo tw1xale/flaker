@@ -70,6 +70,8 @@ with Git that stays out of the way until you want it.
   downloaded and what compiled locally, and asks before compiling packages that
   are not in the cache. Reviews show the closure size before → after, and why each
   rebuilt package was rebuilt (`umbriel  via wlroots-0.20.3, xwayland-26.1.0`).
+- **For AI agents.** `flaker mcp` lets an agent read the system, search options
+  and build your configuration — without sudo and without ever applying it.
 - **Diagnosis.** `flaker doctor` checks the setup; failed commands come with
   hints (GitHub rate limits, Home Manager links into the store, failed units…).
 - **Terminal colors only.** No themes to configure: the interface uses your
@@ -101,8 +103,8 @@ global: -f/--flake <ref[#name]>  -H/--host <name>  --home
 
 ## Interface
 
-Three columns: sections on the left, the items of the section in the middle,
-details on the right. The action bar at the bottom shows the keys that apply.
+Tabs across the top, the list of the current tab on the left and its details on
+the right; the bottom line shows the keys that apply.
 
 | Section  | Shows                                                        | Keys                                  |
 |----------|--------------------------------------------------------------|---------------------------------------|
@@ -114,7 +116,7 @@ details on the right. The action bar at the bottom shows the keys that apply.
 
 Everywhere: `s` apply, `t` try until reboot, `b` apply on next boot, `B` build only,
 `x` clean, `/` find software (`tab`: options), `!` doctor, `g` lazygit,
-`f`/`p`/`P` fetch/pull/push, `1`–`5` or `tab` sections, `?` all keys.
+`f`/`p`/`P` fetch/pull/push, `1`–`5` or `tab` switch tabs, `?` all keys.
 
 Flaker works on the configuration checked out on this machine (`/etc/nixos`,
 `~/nixos`, … or `--flake <dir>`); it builds this host's `nixosConfigurations`
@@ -138,8 +140,8 @@ No tool activates a configuration, edits files or calls sudo. Results carry the
 command to apply (`flaker -f /etc/nixos switch`), which the agent hands to you.
 
 ```sh
-claude mcp add flaker -- flaker -f /etc/nixos mcp     # Claude Code
-codex mcp add flaker -- flaker -f /etc/nixos mcp      # Codex
+claude mcp add -s user flaker -- flaker -f /etc/nixos mcp     # Claude Code
+codex mcp add flaker -- flaker -f /etc/nixos mcp              # Codex
 ```
 
 Other clients take the same command in their MCP settings, e.g. Gemini CLI's
@@ -184,8 +186,9 @@ Or try it without installing: `nix run github:tw1xale/flaker`.
 `~/.config/nixos`, `~/dotfiles/nixos`, `~/dotfiles`, `~/nixos-config`, `~/nixos`
 and `/etc/nixos` that contains `flake.nix`. The configuration matching the
 hostname (or user name) is chosen; `--host` overrides it.
-Root-owned flakes such as `/etc/nixos` are updated and committed through `sudo`,
-with your own Git name and email.
+Root-owned flakes such as `/etc/nixos` are built as you (the Nix daemon writes
+the store, so no password), and updated and committed through `sudo` with your
+own Git name and email.
 
 ## Configuration
 
