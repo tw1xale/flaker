@@ -214,6 +214,9 @@ fn generation_detail(app: &App) -> Vec<Line<'static>> {
         (false, false) => "inactive",
     };
     lines.push(field("state", state));
+    if let Some(number) = generation.same_as {
+        lines.push(field("same as", format!("generation {number}")));
+    }
     if let Some(time) = generation.created {
         lines.push(field(
             "created",
@@ -268,7 +271,7 @@ fn generation_detail(app: &App) -> Vec<Line<'static>> {
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        " ⏎ compare with current · a go back to it · o rebuild its commit",
+        " ⏎ compare with current · a go back to it (the configuration can follow) · o rebuild its commit",
         style::muted(),
     ));
     lines

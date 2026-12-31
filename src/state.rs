@@ -75,6 +75,10 @@ fn merge(content: &str) -> HashMap<String, Entry> {
                 if !entry.summary.is_empty() {
                     existing.summary.clone_from(&entry.summary);
                 }
+                // Trying a closure again does not make it less applied than it was.
+                if !entry.mode.is_empty() && entry.mode != "test" {
+                    existing.mode.clone_from(&entry.mode);
+                }
                 if existing.time == 0 {
                     existing.time = entry.time;
                 }
@@ -127,6 +131,7 @@ mod tests {
         let content = fs::read_to_string(&path).unwrap() + "not json\n";
         let entries = merge(&content);
         let entry = &entries["/nix/store/a"];
+        assert_eq!(entry.mode, "switch");
         assert_eq!(entry.commit.as_deref(), Some("new"));
         assert!(!entry.dirty);
         assert_eq!(entry.time, 10);

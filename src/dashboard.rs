@@ -7,6 +7,7 @@ use crate::actions::lock::LockedInput;
 use crate::actions::nix::{self, Generation};
 use crate::actions::{FlakeContext, Target, TargetKind, git, run_silent};
 use crate::config::Config;
+use crate::flow;
 use crate::state::Entry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,8 @@ pub enum CardAction {
     ShowUpdates,
     Clean,
     Doctor,
+    /// Make the configuration's files those of this commit again.
+    Restore(String),
     UseTarget(Target),
     Nothing,
 }
@@ -78,6 +81,9 @@ pub struct Facts<'a> {
     pub journal: &'a std::collections::HashMap<String, Entry>,
     pub repo: Option<&'a git::RepoStatus>,
     pub targets: &'a [Target],
+    /// The closure running now, and the one the machine starts with.
+    pub running: Option<PathBuf>,
+    pub default: Option<PathBuf>,
 }
 
 const DAY: i64 = 24 * 60 * 60;
@@ -178,37 +184,77 @@ fn configuration(facts: &Facts<'_>) -> Card {
             .on_enter("apply", CardAction::Apply)
             .with("Not a Git checkout: changes are not tracked.");
     };
-    // What the running system was built from, as Flaker recorded it.
-    let applied = facts
-        .generations
-        .iter()
-        .find(|g| g.current)
-        .and_then(|g| facts.journal.get(&g.store_path.display().to_string()));
-    let in_sync = applied.is_some_and(|entry| {
-        !entry.dirty && entry.commit.is_some() && entry.commit == repo.head && !repo.is_dirty()
-    });
-    let mut card = if repo.is_dirty() {
+    // What the closures were built from, as Flaker recorded it.
+    let entry =
+        |closure: &Option<PathBuf>| facts.journal.get(&closure.as_ref()?.display().to_string());
+    let applied = entry(&facts.default);
+    let drift = applied.and_then(|entry| flow::drift(facts.ctx, facts.journal, entry));
+    let matches = drift.as_ref().is_some_and(|drift| drift.matches);
+    let undone = drift.as_ref().filter(|drift| drift.went_back);
+    let runs_default = facts.running == facts.default;
+    let runs_untried = !runs_default
+        && entry(&facts.running)
+            .and_then(|entry| flow::drift(facts.ctx, facts.journal, entry))
+            .is_some_and(|drift| drift.matches);
+
+    let mut card = if matches && !runs_default {
         Card::new(
-            Tone::Warn,
-            format!(
-                "{} changed file(s) in the configuration",
-                repo.changes.len()
-            ),
-            "s applies them; c commits",
+            Tone::Info,
+            "The configuration starts with the next boot",
+            "another generation is running now",
+        )
+        .on_enter("history", CardAction::ShowHistory)
+    } else if matches && repo.is_dirty() {
+        Card::new(
+            Tone::Info,
+            "The system runs the configuration",
+            format!("{} file(s) not committed; c commits", repo.changes.len()),
         )
         .on_enter("show changes", CardAction::ShowChanges)
-    } else if in_sync {
+    } else if matches {
         Card::new(
             Tone::Good,
             "The system runs the committed configuration",
             "nothing to apply",
         )
         .on_enter("history", CardAction::ShowHistory)
+    } else if runs_untried {
+        Card::new(
+            Tone::Warn,
+            "The configuration is only active until the next reboot",
+            "s keeps it",
+        )
+        .on_enter("apply", CardAction::Apply)
+    } else if repo.is_dirty() {
+        Card::new(
+            Tone::Warn,
+            format!(
+                "{} changed file(s) in the configuration",
+                repo.changes.len()
+            ),
+            if undone.is_some() {
+                "s applies them and what going back undid"
+            } else {
+                "s applies them; c commits"
+            },
+        )
+        .on_enter("show changes", CardAction::ShowChanges)
+    } else if let (Some(_), Some(commit)) = (undone, applied.and_then(|entry| entry.commit.clone()))
+    {
+        Card::new(
+            Tone::Warn,
+            "The system went back, the configuration did not",
+            format!(
+                "the system is at {}; s would apply the newer changes again",
+                git::short(&commit)
+            ),
+        )
+        .on_enter("bring the configuration back", CardAction::Restore(commit))
     } else if applied.is_some() {
         Card::new(
             Tone::Warn,
-            "Commits since the last apply",
-            "s builds and applies them",
+            "The configuration differs from the system",
+            "s builds and applies it",
         )
         .on_enter("apply", CardAction::Apply)
     } else {
@@ -219,6 +265,25 @@ fn configuration(facts: &Facts<'_>) -> Card {
         )
         .on_enter("apply", CardAction::Apply)
     };
+    if let Some(drift) = &drift
+        && !drift.matches
+        && !drift.pending.is_empty()
+    {
+        card = card.with(if drift.went_back {
+            "In the configuration, but not in the system:"
+        } else {
+            "Commits since the last apply:"
+        });
+        for commit in drift.pending.iter().take(8) {
+            card = card.with(format!("  {}", commit.line()));
+        }
+        if drift.pending.len() > 8 {
+            card = card.with(format!(
+                "  … and {} more",
+                drift.pending.len().saturating_sub(8)
+            ));
+        }
+    }
     for change in repo.changes.iter().take(8) {
         card = card.with(format!("{} {}", change.code, change.path));
     }
@@ -706,6 +771,8 @@ mod tests {
                 journal: &journal,
                 repo: None,
                 targets: &[],
+                running: None,
+                default: None,
             };
             (updates(&facts, now), machine(&facts))
         };
@@ -720,5 +787,116 @@ mod tests {
         assert_eq!(machine.title, "box · NixOS 26.11");
         let stale = [("nixpkgs".to_string(), input(60, now))];
         assert_eq!(make(&stale).0.tone, Tone::Bad);
+    }
+
+    /// A repository with a commit per title, and a journal that applied each of them.
+    fn applied_history(
+        titles: &[&str],
+    ) -> (
+        crate::test_support::TempDir,
+        Vec<String>,
+        std::collections::HashMap<String, Entry>,
+    ) {
+        let dir = crate::test_support::TempDir::new();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&dir)
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let mut hashes = Vec::new();
+        let mut journal = std::collections::HashMap::new();
+        for title in titles {
+            std::fs::write(dir.join("flake.nix"), title).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", title]);
+            let hash = git(&["rev-parse", "HEAD"]);
+            let store_path = format!("/nix/store/{title}");
+            journal.insert(
+                store_path.clone(),
+                Entry {
+                    store_path,
+                    mode: "switch".to_string(),
+                    commit: Some(hash.clone()),
+                    ..Entry::default()
+                },
+            );
+            hashes.push(hash);
+        }
+        (dir, hashes, journal)
+    }
+
+    #[test]
+    fn configuration_card_tells_going_back_from_new_commits() {
+        let (dir, hashes, mut journal) = applied_history(&["one", "two", "three"]);
+        let ctx = crate::actions::FlakeContext {
+            flake_dir: dir.to_path_buf(),
+            flake_ref: dir.display().to_string(),
+            nixos_hosts: vec!["box".to_string()],
+            home_configs: Vec::new(),
+            target: Target::nixos("box"),
+            is_git: true,
+            needs_sudo: false,
+            nix_args: Vec::new(),
+        };
+        let config = Config::default();
+        let card =
+            |journal: &std::collections::HashMap<String, Entry>, running: &str, default: &str| {
+                let repo = git::status(&dir).unwrap();
+                configuration(&Facts {
+                    ctx: &ctx,
+                    config: &config,
+                    host: "box",
+                    nixos_version: None,
+                    kernel: None,
+                    inputs: &[],
+                    generations: &[],
+                    journal,
+                    repo: Some(&repo),
+                    targets: &[],
+                    running: Some(PathBuf::from(format!("/nix/store/{running}"))),
+                    default: Some(PathBuf::from(format!("/nix/store/{default}"))),
+                })
+            };
+        assert_eq!(card(&journal, "three", "three").tone, Tone::Good);
+
+        // The system went back to the first configuration; the files did not.
+        let back = card(&journal, "one", "one");
+        assert_eq!(back.action, CardAction::Restore(hashes[0].clone()));
+        let detail = back.detail.join("\n");
+        assert!(
+            detail.contains("three") && detail.contains("two"),
+            "{detail}"
+        );
+
+        // Applied for the next boot, or an older generation chosen in the boot menu.
+        assert!(card(&journal, "one", "three").title.contains("next boot"));
+        // Tried with `test`: running, but not what the machine starts with.
+        let tried = card(&journal, "three", "one");
+        assert!(tried.title.contains("until the next reboot"));
+        assert_eq!(tried.action, CardAction::Apply);
+
+        // Commits that were never applied are simply new.
+        journal.remove("/nix/store/two");
+        journal.remove("/nix/store/three");
+        let new = card(&journal, "one", "one");
+        assert_eq!(new.action, CardAction::Apply);
+        assert!(new.detail.iter().any(|line| line.contains("three")));
+
+        // Files brought back without a commit describe the system all the same.
+        git::restore_files(&dir, false, &hashes[0]).unwrap();
+        let uncommitted = card(&journal, "one", "one");
+        assert_eq!(uncommitted.title, "The system runs the configuration");
     }
 }

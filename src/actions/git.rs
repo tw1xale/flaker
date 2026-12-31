@@ -1,4 +1,6 @@
-use crate::actions::{make_cmd, make_cmd_with_config, run_silent, run_visible};
+use crate::actions::{
+    make_cmd, make_cmd_with_config, run_silent, run_silent_with_input, run_visible,
+};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -67,14 +69,19 @@ fn git_command(dir: &Path, needs_sudo: bool) -> Result<Command> {
 fn mutation(dir: &Path, needs_sudo: bool, args: &[&str], title: &str) -> Result<()> {
     let mut command = git_command(dir, needs_sudo)?;
     command.args(args);
+    // Commit messages can have a body; the first line is enough to recognise the command.
+    let shown: Vec<String> = args
+        .iter()
+        .map(|arg| match arg.split_once('\n') {
+            Some((first, _)) => format!("{first} …"),
+            None => (*arg).to_string(),
+        })
+        .collect();
+    let shown = shown.join(" ");
     let prefix = if needs_sudo { "sudo " } else { "" };
-    let status = run_visible(
-        title,
-        &format!("{prefix}git {}", args.join(" ")),
-        &mut command,
-    )?;
+    let status = run_visible(title, &format!("{prefix}git {shown}"), &mut command)?;
     if !status.success() {
-        bail!("git {} exited with status {status}", args.join(" "));
+        bail!("git {shown} exited with status {status}");
     }
     Ok(())
 }
@@ -96,11 +103,18 @@ pub fn has_staged_changes(dir: &Path) -> Result<bool> {
     diff_status(&output)
 }
 
-/// Include staged, unstaged and untracked changes, propagating repository errors.
+/// Include staged, unstaged and untracked changes below `dir`, propagating repository errors.
 pub fn has_uncommitted_changes(dir: &Path) -> Result<bool> {
     let output = checked_output(
         dir,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ],
     )?;
     Ok(!output.stdout.is_empty())
 }
@@ -215,6 +229,7 @@ pub fn open_client(dir: &Path, needs_sudo: bool, command: &[&str]) -> Result<()>
 pub struct FileChange {
     /// Two-letter porcelain code: index then worktree, `??` for untracked.
     pub code: String,
+    /// Relative to the flake's directory, which may be below the repository root.
     pub path: String,
 }
 
@@ -249,8 +264,9 @@ impl RepoStatus {
     }
 }
 
-/// Parse `git status --porcelain=v2 --branch -z`.
-pub fn parse_status(raw: &[u8]) -> RepoStatus {
+/// Parse `git status --porcelain=v2 --branch -z`, which names files from the repository
+/// root; `prefix` is the directory (`nixos/`) the paths are wanted relative to.
+pub fn parse_status(raw: &[u8], prefix: &str) -> RepoStatus {
     let text = String::from_utf8_lossy(raw);
     let mut status = RepoStatus::default();
     let mut records = text.split('\0');
@@ -306,14 +322,27 @@ pub fn parse_status(raw: &[u8]) -> RepoStatus {
         {
             status.changes.push(FileChange {
                 code: code.replace('.', " "),
-                path,
+                path: path
+                    .strip_prefix(prefix)
+                    .map_or_else(|| path.clone(), str::to_string),
             });
         }
     }
     status
 }
 
-/// Current branch, upstream distance (as of the last fetch) and changes.
+/// `dir` as seen from the repository root, e.g. `nixos/`; empty at the root itself.
+fn prefix(dir: &Path) -> Result<String> {
+    if dir.join(".git").exists() {
+        return Ok(String::new());
+    }
+    let output = checked_output(dir, &["rev-parse", "--show-prefix"])?;
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end_matches('\n')
+        .to_string())
+}
+
+/// Current branch, upstream distance (as of the last fetch) and changes below `dir`.
 pub fn status(dir: &Path) -> Result<RepoStatus> {
     let output = checked_output(
         dir,
@@ -323,9 +352,11 @@ pub fn status(dir: &Path) -> Result<RepoStatus> {
             "--branch",
             "-z",
             "--untracked-files=all",
+            "--",
+            ".",
         ],
     )?;
-    Ok(parse_status(&output.stdout))
+    Ok(parse_status(&output.stdout, &prefix(dir)?))
 }
 
 /// Make new files visible to Nix without staging their content (`git add -N`).
@@ -393,6 +424,162 @@ pub fn subject(dir: &Path, rev: &str) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// A file as of a commit; None when the commit or the file does not exist.
+pub fn file_at(dir: &Path, rev: &str, path: &str) -> Option<String> {
+    let spec = format!("{rev}:./{path}");
+    run_silent(read_command(dir).args(["show", "--end-of-options", &spec]))
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// One commit, for lists shown to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    pub hash: String,
+    pub subject: String,
+}
+
+impl Commit {
+    /// `d542474 telegram from unstable`
+    pub fn line(&self) -> String {
+        format!("{} {}", short(&self.hash), self.subject)
+    }
+}
+
+pub fn short(hash: &str) -> String {
+    hash.chars().take(7).collect()
+}
+
+/// How the configuration's files relate to an older (or other) commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Since {
+    /// The tracked files are exactly those of the commit, committed or not.
+    pub matches: bool,
+    /// Commits made since then, newest first. A commit that brought the files back to
+    /// the same state ends the list, because nothing before it has an effect any more.
+    pub commits: Vec<Commit>,
+}
+
+/// Compare the configuration in `dir` with what it was in `base`.
+pub fn since(dir: &Path, base: &str) -> Result<Since> {
+    let output = run_silent(read_command(dir).args([
+        "diff",
+        "--quiet",
+        "--end-of-options",
+        base,
+        "--",
+        ".",
+    ]))?;
+    if !diff_status(&output)? {
+        return Ok(Since {
+            matches: true,
+            commits: Vec::new(),
+        });
+    }
+    let range = format!("{base}..HEAD");
+    let output = checked_output(
+        dir,
+        &[
+            "log",
+            "-200",
+            "--format=%H%x1f%s",
+            "--end-of-options",
+            &range,
+            "--",
+            ".",
+        ],
+    )?;
+    let commits: Vec<Commit> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('\x1f'))
+        .map(|(hash, subject)| Commit {
+            hash: hash.to_string(),
+            subject: subject.to_string(),
+        })
+        .collect();
+    let base_tree = trees(dir, &[base])?.into_iter().next().flatten();
+    let hashes: Vec<&str> = commits.iter().map(|c| c.hash.as_str()).collect();
+    let trees = trees(dir, &hashes)?;
+    Ok(Since {
+        matches: false,
+        commits: commits
+            .into_iter()
+            .zip(trees)
+            .take_while(|(_, tree)| base_tree.is_none() || *tree != base_tree)
+            .map(|(commit, _)| commit)
+            .collect(),
+    })
+}
+
+/// The tree of `dir` in each commit; None where it does not exist.
+fn trees(dir: &Path, commits: &[&str]) -> Result<Vec<Option<String>>> {
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let specs: String = commits.iter().map(|c| format!("{c}:./\n")).collect();
+    let output = run_silent_with_input(
+        read_command(dir).args(["cat-file", "--batch-check=%(objecttype) %(objectname)"]),
+        &specs,
+    )?;
+    check_output(&output, "cat-file")?;
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.strip_prefix("tree ").map(str::to_string))
+        .collect())
+}
+
+/// Files that bringing the configuration back to `rev` would overwrite: uncommitted
+/// edits, and untracked or ignored files where the commit has a file of its own.
+pub fn restore_blockers(dir: &Path, rev: &str) -> Result<Vec<String>> {
+    let mut blockers: Vec<String> = status(dir)?
+        .changes
+        .into_iter()
+        .filter(|change| !change.is_untracked())
+        .map(|change| format!("{} {}", change.code, change.path))
+        .collect();
+    let created = checked_output(
+        dir,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--relative",
+            "--diff-filter=A",
+            "-z",
+            "HEAD",
+            rev,
+            "--",
+            ".",
+        ],
+    )?;
+    blockers.extend(
+        String::from_utf8_lossy(&created.stdout)
+            .split('\0')
+            .filter(|path| !path.is_empty() && dir.join(path).symlink_metadata().is_ok())
+            .map(|path| format!("?? {path}")),
+    );
+    Ok(blockers)
+}
+
+/// Make the tracked files below `dir` those of `rev`, staged but not committed.
+/// Check [`restore_blockers`] first: edits to these files are overwritten.
+pub fn restore_files(dir: &Path, needs_sudo: bool, rev: &str) -> Result<()> {
+    if file_at(dir, rev, "flake.nix").is_none() {
+        bail!(
+            "Commit {} has no flake.nix here. No files were changed.",
+            short(rev)
+        );
+    }
+    let source = format!("--source={rev}");
+    mutation(
+        dir,
+        needs_sudo,
+        &["restore", &source, "--staged", "--worktree", "--", "."],
+        "BRINGING THE CONFIGURATION BACK",
+    )
 }
 
 /// Recent history as (hash, subject, unix time) for the log panel.
@@ -584,7 +771,7 @@ mod tests {
     #[test]
     fn porcelain_v2_status_is_parsed() {
         let raw = b"# branch.oid 0123abcd\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -1\x001 .M N... 100644 100644 100644 aaa bbb configuration.nix\x002 R. N... 100644 100644 100644 aaa bbb R100 hosts/new name.nix\0hosts/old.nix\0? new.nix\0";
-        let status = parse_status(raw);
+        let status = parse_status(raw, "");
         assert_eq!(status.branch.as_deref(), Some("main"));
         assert_eq!((status.ahead, status.behind), (2, 1));
         let paths: Vec<&str> = status.changes.iter().map(|c| c.path.as_str()).collect();
@@ -614,6 +801,119 @@ mod tests {
         assert_eq!(recent_commits(&repo.0, 5).unwrap().len(), 1);
         let diff = diff_file(&repo.0, &after.changes[0]).unwrap();
         assert!(diff.contains("hosts/new.nix"), "{diff}");
+    }
+
+    #[test]
+    fn a_flake_below_the_repository_root_uses_paths_relative_to_itself() {
+        let repo = Repo::new();
+        repo.write("nixos/flake.nix", "{}");
+        repo.write("nixos/flake.lock", "old");
+        repo.write("shell/rc", "old");
+        repo.commit("initial");
+        let first = repo.git(&["rev-parse", "HEAD"]).trim().to_string();
+        let dir = repo.0.join("nixos");
+        // Other parts of the repository are not the configuration's business.
+        repo.write("shell/rc", "new");
+        assert!(!status(&dir).unwrap().is_dirty());
+        assert!(!has_uncommitted_changes(&dir).unwrap());
+
+        repo.write("nixos/hosts/new.nix", "{ }");
+        let untracked = status(&dir).unwrap().untracked();
+        assert_eq!(untracked, ["hosts/new.nix"]);
+        intent_to_add(&dir, false, &untracked).unwrap();
+        repo.write("nixos/flake.lock", "new");
+        let changes = status(&dir).unwrap().changes;
+        let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["flake.lock", "hosts/new.nix"]);
+        assert!(diff_file(&dir, &changes[0]).unwrap().contains("+new"));
+
+        assert!(commit_changes(&dir, false, "change", ".").unwrap());
+        assert_eq!(repo.git(&["show", "HEAD:shell/rc"]), "old");
+        assert_eq!(file_at(&dir, &first, "flake.lock").as_deref(), Some("old"));
+
+        restore_files(&dir, false, &first).unwrap();
+        git_commit_paths(&dir, false, "back", &[".".to_string()]).unwrap();
+        assert!(since(&dir, &first).unwrap().matches);
+        assert!(!dir.join("hosts/new.nix").exists());
+        assert_eq!(
+            std::fs::read_to_string(repo.0.join("shell/rc")).unwrap(),
+            "new"
+        );
+    }
+
+    #[test]
+    fn history_since_a_commit_ends_where_the_files_were_the_same() {
+        let repo = Repo::new();
+        let hash = || repo.git(&["rev-parse", "HEAD"]).trim().to_string();
+        let subjects = |base: &str| -> Vec<String> {
+            since(&repo.0, base)
+                .unwrap()
+                .commits
+                .into_iter()
+                .map(|c| c.subject)
+                .collect()
+        };
+        repo.write("flake.nix", "one");
+        repo.commit("one");
+        let one = hash();
+        assert!(since(&repo.0, &one).unwrap().matches);
+        repo.write("flake.nix", "two");
+        assert!(!since(&repo.0, &one).unwrap().matches);
+        assert!(subjects(&one).is_empty());
+        repo.commit("two");
+        repo.write("extra.nix", "{ }");
+        repo.commit("three");
+        assert_eq!(subjects(&one), ["three", "two"]);
+
+        restore_files(&repo.0, false, &one).unwrap();
+        // Brought back but not committed: the files match all the same.
+        assert!(since(&repo.0, &one).unwrap().matches);
+        git_commit_paths(&repo.0, false, "back", &[".".to_string()]).unwrap();
+        assert!(since(&repo.0, &one).unwrap().matches);
+        assert_eq!(repo.git(&["log", "--format=%s"]).lines().count(), 4);
+        repo.write("flake.nix", "five");
+        repo.commit("five");
+        assert_eq!(subjects(&one), ["five"]);
+        assert!(since(&repo.0, "0123456789012345678901234567890123456789").is_err());
+    }
+
+    #[test]
+    fn restoring_never_overwrites_work_that_is_not_committed() {
+        let repo = Repo::new();
+        repo.write("flake.nix", "one");
+        repo.write("secret.nix", "old secret");
+        repo.write(
+            "moved.nix",
+            "a file long enough to be detected as renamed\n",
+        );
+        repo.commit("one");
+        let one = repo.git(&["rev-parse", "HEAD"]).trim().to_string();
+        repo.git(&["rm", "-q", "--cached", "secret.nix"]);
+        repo.git(&["mv", "moved.nix", "elsewhere.nix"]);
+        repo.write(".gitignore", "secret.nix\n");
+        repo.commit("two");
+        repo.write("notes.txt", "unrelated and untracked");
+        assert_eq!(
+            restore_blockers(&repo.0, &one).unwrap(),
+            ["?? secret.nix"],
+            "an ignored file is in the way, an unrelated one is not"
+        );
+        std::fs::remove_file(repo.0.join("secret.nix")).unwrap();
+        assert!(restore_blockers(&repo.0, &one).unwrap().is_empty());
+        repo.write("flake.nix", "edited");
+        assert_eq!(restore_blockers(&repo.0, &one).unwrap(), [" M flake.nix"]);
+    }
+
+    #[test]
+    fn a_commit_without_a_flake_is_not_restored() {
+        let repo = Repo::new();
+        repo.write("readme", "before Nix");
+        repo.commit("one");
+        let one = repo.git(&["rev-parse", "HEAD"]).trim().to_string();
+        repo.write("flake.nix", "{}");
+        repo.commit("two");
+        assert!(restore_files(&repo.0, false, &one).is_err());
+        assert!(repo.0.join("flake.nix").exists());
     }
 
     #[test]

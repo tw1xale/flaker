@@ -1,4 +1,4 @@
-.TH FLAKER 1 "December 2026" "flaker 0.4.0" "User Commands"
+.TH FLAKER 1 "January 2027" "flaker 0.5.0" "User Commands"
 .SH NAME
 flaker \- manage a NixOS flake: build, review, switch, update, clean
 .SH SYNOPSIS
@@ -43,9 +43,22 @@ Package changes of the working tree, of a commit, or between two commits, relati
 .TP
 \fBgens\fR
 List generations with the commit each one was built from (when built by Flaker).
+\fB= N\fR marks a generation that is the same system as generation \fIN\fR.
 .TP
 \fBrollback\fR [\fIGEN\fR]
-Activate the previous or the given generation.
+Go back to \fIGEN\fR, or to what was in use before the current system first appeared;
+repeating it goes further back.
+Then offer to bring the files of the configuration back to the commit that generation
+was built from, as a new commit. If they stay, the next rebuild applies them again.
+Uncommitted changes are never overwritten.
+\fB\-\-restore\fR and \fB\-\-no\-restore\fR decide without asking; \fB\-y\fR,
+\fB\-m\fR, \fB\-n\fR/\fB\-\-no\-commit\fR, \fB\-\-push\fR and \fB\-\-no\-push\fR
+work as for \fBswitch\fR.
+.TP
+\fBrestore\fR [\fIREV\fR]
+Bring the files of the configuration back to \fIREV\fR, or to the commit the current
+system was built from, without changing the system. This makes a new commit;
+with \fB\-n\fR the change is left uncommitted.
 .TP
 \fBclean\fR
 Delete old generations, collect garbage and refresh boot entries.
@@ -97,8 +110,8 @@ Pass every following argument to nix builds.
 Print help or version.
 .SH ENVIRONMENT
 .TP
-\fBFLAKER_TARGET\fR, \fBFLAKER_DIR\fR, \fBNH_FLAKE\fR
-Select the flake (and optionally the configuration).
+\fBFLAKER_TARGET\fR, \fBFLAKE_TARGET\fR, \fBFLAKER_DIR\fR, \fBFLAKE_DIR\fR, \fBNH_FLAKE\fR
+Select the flake (and optionally the configuration). The first one that is not empty wins.
 .TP
 \fBNO_COLOR\fR
 Disable colors.

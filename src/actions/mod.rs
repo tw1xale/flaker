@@ -122,18 +122,36 @@ fn attr_name(name: &str) -> String {
     }
 }
 
-impl FlakeContext {
-    /// Classic `ref#name` form accepted by nixos-rebuild and home-manager.
-    pub fn flake_target(&self) -> String {
-        format!("{}#{}", self.flake_ref, self.target.name)
+/// A path as it is written in a URL: everything but plain characters is percent-encoded.
+fn url_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut url = String::new();
+    for byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~+@".contains(byte) {
+            url.push(char::from(*byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
     }
+    url
+}
 
+impl FlakeContext {
     /// Flake reference for a committed revision, or the working tree when `rev` is None.
     pub fn flake_ref_at(&self, rev: Option<&str>) -> String {
-        match rev {
-            Some(rev) => format!("git+file://{}?rev={rev}", self.flake_dir.display()),
-            None => self.flake_ref.clone(),
-        }
+        let Some(rev) = rev else {
+            return self.flake_ref.clone();
+        };
+        // Git is fetched from the root of the repository; the flake may be below it.
+        let root = git_root(&self.flake_dir).unwrap_or_else(|| self.flake_dir.clone());
+        let below = self
+            .flake_dir
+            .strip_prefix(&root)
+            .ok()
+            .filter(|below| !below.as_os_str().is_empty())
+            .map(|below| format!("dir={}&", url_path(below)))
+            .unwrap_or_default();
+        format!("git+file://{}?{below}rev={rev}", url_path(&root))
     }
 
     /// The derivation that `nix build` must realise for a target.
@@ -274,9 +292,17 @@ pub fn parse_flake_configs(content: &str) -> Vec<String> {
     parse_flake_outputs(content, "nixosConfigurations")
 }
 
-/// Checks if a given directory is a Git repository.
+/// The checkout a directory belongs to: the closest ancestor with a `.git`.
+pub fn git_root(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Checks if a given directory is inside a Git repository.
 pub fn is_git_repo(dir: &Path) -> bool {
-    if dir.join(".git").exists() {
+    // Asking Git fails for a subdirectory of a repository owned by somebody else.
+    if git_root(dir).is_some() {
         return true;
     }
     Command::new("git")
@@ -404,11 +430,23 @@ fn absolute_flake_dir(path: &str) -> Result<PathBuf> {
         .with_context(|| format!("Cannot access flake directory {}", absolute.display()))
 }
 
-fn non_empty_env(names: &[&str]) -> Option<String> {
-    names
-        .iter()
-        .find_map(|name| std::env::var(name).ok())
-        .filter(|value| !value.trim().is_empty())
+/// The flake named by the environment, then by the configuration file.
+/// An empty variable counts as unset.
+fn selected_flake(
+    variable: impl Fn(&str) -> Option<String>,
+    general: &crate::config::GeneralConfig,
+) -> Option<String> {
+    [
+        "FLAKER_TARGET",
+        "FLAKE_TARGET",
+        "FLAKER_DIR",
+        "FLAKE_DIR",
+        "NH_FLAKE",
+    ]
+    .iter()
+    .find_map(|name| non_empty(&variable(name)?))
+    .or_else(|| non_empty(&general.flake_target))
+    .or_else(|| non_empty(&general.flake_dir))
 }
 
 fn non_empty(value: &str) -> Option<String> {
@@ -418,19 +456,15 @@ fn non_empty(value: &str) -> Option<String> {
 
 /// Find the flake and the configuration to operate on.
 ///
-/// Precedence: command line, `FLAKER_TARGET`/`FLAKER_DIR`, then the configuration file.
+/// Precedence: command line, `FLAKER_TARGET`, `FLAKER_DIR`, `NH_FLAKE`, then the
+/// configuration file.
 pub fn detect_flake_context_with(config: &Config, overrides: &Overrides) -> Result<FlakeContext> {
     let mut nix_args = config.general.nix_args.clone();
     nix_args.extend(overrides.nix_args.iter().cloned());
     let explicit = overrides
         .flake
         .clone()
-        .or_else(|| non_empty_env(&["FLAKER_TARGET", "FLAKE_TARGET", "NH_FLAKE"]))
-        .or_else(|| non_empty(&config.general.flake_target))
-        .or_else(|| {
-            non_empty_env(&["FLAKER_DIR", "FLAKE_DIR"])
-                .or_else(|| non_empty(&config.general.flake_dir))
-        });
+        .or_else(|| selected_flake(|name| std::env::var(name).ok(), &config.general));
 
     let (reference, selector) = match &explicit {
         Some(target) => match target.split_once('#') {
@@ -497,11 +531,7 @@ pub fn make_cmd_with_config(
     needs_sudo: bool,
     extra_config: &[(&str, String)],
 ) -> Command {
-    let repository = dir.canonicalize().ok().and_then(|path| {
-        path.ancestors()
-            .find(|ancestor| ancestor.join(".git").exists())
-            .map(Path::to_path_buf)
-    });
+    let repository = dir.canonicalize().ok().and_then(|path| git_root(&path));
     let mut command = if needs_sudo {
         let mut command = Command::new("sudo");
         command.arg("env");
@@ -736,6 +766,26 @@ pub fn run_silent(cmd: &mut Command) -> Result<Output> {
         .context("Failed to execute command")
 }
 
+/// Like [`run_silent`], with text on the command's stdin.
+///
+/// The text must fit a pipe buffer or be read before the command writes much itself.
+pub fn run_silent_with_input(cmd: &mut Command, input: &str) -> Result<Output> {
+    let _pipe = crate::sigpipe::Ignored::new();
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to execute command")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A command that stopped reading says why in its status and stderr.
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    child
+        .wait_with_output()
+        .context("Failed to execute command")
+}
+
 /// `sudo ` when the command will be elevated, for human-readable command lines.
 pub const fn sudo_prefix(needs_sudo: bool) -> &'static str {
     if needs_sudo { "sudo " } else { "" }
@@ -836,6 +886,74 @@ mod tests {
             "git+file:///etc/nixos?rev=abc#homeConfigurations.\"me@box\".activationPackage"
         );
         assert_eq!(ctx.targets().len(), 2);
+    }
+
+    #[test]
+    fn commits_of_a_flake_below_the_repository_root_name_its_directory() {
+        let repo = crate::test_support::TempDir::new();
+        let flake = repo.join("my nixos");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&flake).unwrap();
+        let mut ctx = FlakeContext {
+            flake_ref: flake.display().to_string(),
+            flake_dir: flake,
+            nixos_hosts: Vec::new(),
+            home_configs: Vec::new(),
+            target: Target::nixos("box"),
+            is_git: true,
+            needs_sudo: false,
+            nix_args: Vec::new(),
+        };
+        let root = repo.display();
+        assert!(is_git_repo(&ctx.flake_dir));
+        assert_eq!(
+            ctx.flake_ref_at(Some("abc")),
+            format!("git+file://{root}?dir=my%20nixos&rev=abc")
+        );
+        ctx.flake_dir = repo.to_path_buf();
+        assert_eq!(
+            ctx.flake_ref_at(Some("abc")),
+            format!("git+file://{root}?rev=abc")
+        );
+    }
+
+    #[test]
+    fn environment_selects_the_flake_before_the_configuration_file() {
+        let general = crate::config::GeneralConfig {
+            flake_target: "/config-target".to_string(),
+            flake_dir: "/config-dir".to_string(),
+            ..Default::default()
+        };
+        let select = |variables: &[(&str, &str)]| {
+            selected_flake(
+                |name| {
+                    variables
+                        .iter()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, value)| (*value).to_string())
+                },
+                &general,
+            )
+            .unwrap()
+        };
+        assert_eq!(select(&[]), "/config-target");
+        assert_eq!(select(&[("FLAKER_DIR", "/dir")]), "/dir");
+        assert_eq!(
+            select(&[("FLAKER_DIR", "/dir"), ("NH_FLAKE", "/nh")]),
+            "/dir"
+        );
+        assert_eq!(
+            select(&[("FLAKER_TARGET", " "), ("NH_FLAKE", "/nh")]),
+            "/nh"
+        );
+    }
+
+    #[test]
+    fn input_reaches_a_command_and_an_early_exit_is_no_error() {
+        let output = run_silent_with_input(&mut Command::new("cat"), "text").unwrap();
+        assert_eq!(output.stdout, b"text");
+        let output = run_silent_with_input(&mut Command::new("true"), &"x".repeat(1 << 20));
+        assert!(output.unwrap().status.success());
     }
 
     #[test]

@@ -9,7 +9,8 @@ commands=(
     'update:update flake inputs'
     'diff:package changes of the tree or commits'
     'gens:list generations'
-    'rollback:activate an earlier generation'
+    'rollback:go back to an earlier generation'
+    'restore:bring the configuration back to what the system runs'
     'clean:delete old generations and collect garbage'
     'search:search packages'
     'option:search NixOS and Home Manager options'
@@ -41,6 +42,8 @@ _arguments -C \
     '--no-commit[never commit]' \
     '--push[push without asking]' \
     '--no-push[never push]' \
+    '(--no-restore)--restore[bring the configuration back too]' \
+    '(--restore)--no-restore[leave the configuration alone]' \
     '(-k --keep)'{-k,--keep}'[generations to keep]:count:' \
     '(-K --keep-since)'{-K,--keep-since}'[keep younger than age]:age:' \
     '--gcroots[remove result/.direnv roots]' \

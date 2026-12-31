@@ -100,6 +100,23 @@ pub fn current_closure(kind: TargetKind) -> Option<PathBuf> {
     }
 }
 
+/// The closure the next start of the machine uses. Home Manager has no such notion:
+/// what was activated last stays.
+pub fn default_closure(kind: TargetKind) -> Option<PathBuf> {
+    match kind {
+        TargetKind::Nixos => fs::canonicalize(SYSTEM_PROFILE).ok(),
+        TargetKind::Home => current_home(),
+    }
+}
+
+/// Whether `path` stays in use after a reboot. False after `test`, or when an older
+/// generation was chosen in the boot menu.
+pub fn is_default(kind: TargetKind, path: &Path) -> bool {
+    kind == TargetKind::Home
+        || default_closure(kind)
+            .is_some_and(|default| fs::canonicalize(path).is_ok_and(|path| path == default))
+}
+
 /// Whether `nom` should render build output: configured on and installed.
 pub fn nom_program(enabled: bool) -> Option<PathBuf> {
     enabled.then(|| find_program("nom").ok()).flatten()
@@ -148,6 +165,8 @@ pub fn build(
 
     let _suspender = TerminalSuspender::suspend()?;
     crate::term::header(&title, &description);
+    // nom may stop before the build does; that must not end Flaker.
+    let _pipe = crate::sigpipe::Ignored::new();
     cmd.stdin(Stdio::inherit()).stdout(Stdio::piped());
     cmd.stderr(if nom.is_some() {
         Stdio::piped()
@@ -185,7 +204,10 @@ pub fn build(
     }
     if let Some(monitor) = monitor.as_mut() {
         // nom only renders output; the build status is what matters.
-        let _ = monitor.wait();
+        let shown = monitor.wait().is_ok_and(|status| status.success());
+        if !shown && status.success() {
+            crate::term::warn("nom stopped early; the build itself finished");
+        }
     }
     if !status.success() {
         bail!(crate::diagnose::with_hints(
@@ -375,28 +397,38 @@ const UNITS_FAILED: i32 = 4;
 
 fn activate_nixos(ctx: &FlakeContext, path: &Path, mode: Activation) -> Result<Option<String>> {
     let elevate = !crate::actions::is_root();
-    let mut cmd = make_cmd("nixos-rebuild", &ctx.flake_dir, elevate);
-    cmd.arg(mode.verb());
-    let shown_path = path.display().to_string();
-    let source = if supports_store_path() {
-        cmd.args(["--store-path", &shown_path]);
-        format!("--store-path {shown_path}")
+    let (mut cmd, description) = if supports_store_path() {
+        let mut cmd = make_cmd("nixos-rebuild", &ctx.flake_dir, elevate);
+        cmd.args([mode.verb(), "--store-path"]).arg(path);
+        let description = format!(
+            "{}nixos-rebuild {} --store-path {}",
+            sudo_prefix(elevate),
+            mode.verb(),
+            path.display()
+        );
+        (cmd, description)
     } else {
-        // Older nixos-rebuild re-evaluates; the build is already in the store.
-        let target = ctx.flake_target();
-        cmd.args(["--flake", &target]).args(&ctx.nix_args);
-        format!("--flake {target}{}", extra_args(&ctx.nix_args))
+        // An older nixos-rebuild would build the working tree again, which is not what
+        // was reviewed when going back or building a commit. Do its two steps instead.
+        if mode != Activation::Test {
+            set_system_profile(path, elevate)?;
+        }
+        let script = path.join("bin/switch-to-configuration");
+        let mut cmd = make_cmd(&script.display().to_string(), Path::new("/"), elevate);
+        cmd.arg(mode.verb());
+        let description = format!(
+            "{}{} {}",
+            sudo_prefix(elevate),
+            script.display(),
+            mode.verb()
+        );
+        (cmd, description)
     };
     let title = match mode {
         Activation::Switch => "SWITCHING SYSTEM",
         Activation::Boot => "SETTING BOOT DEFAULT",
         Activation::Test => "TEST-ACTIVATING SYSTEM",
     };
-    let description = format!(
-        "{}nixos-rebuild {} {source}",
-        sudo_prefix(elevate),
-        mode.verb()
-    );
     let (status, output) = run_captured(title, &description, &mut cmd)?;
     if status.success() {
         return Ok(None);
@@ -409,6 +441,23 @@ fn activate_nixos(ctx: &FlakeContext, path: &Path, mode: Activation) -> Result<O
         )));
     }
     bail!(crate::diagnose::with_hints(message, &output))
+}
+
+/// Make a closure the newest system generation.
+fn set_system_profile(path: &Path, elevate: bool) -> Result<()> {
+    let mut cmd = make_cmd("nix", Path::new("/"), elevate);
+    cmd.args(NIX_FEATURES)
+        .args(["build", "--no-link", "--profile", SYSTEM_PROFILE])
+        .arg(path);
+    run_checked(
+        "ADDING A SYSTEM GENERATION",
+        &format!(
+            "{}nix build --no-link --profile {SYSTEM_PROFILE} {}",
+            sudo_prefix(elevate),
+            path.display()
+        ),
+        &mut cmd,
+    )
 }
 
 /// Update all inputs, or only the named ones.
@@ -440,6 +489,8 @@ pub struct Generation {
     pub booted: bool,
     pub version: Option<String>,
     pub kernel: Option<String>,
+    /// The first generation with the same closure, when this one went back to it.
+    pub same_as: Option<u64>,
 }
 
 fn generation_number(link_name: &Path, profile_name: &str) -> Option<u64> {
@@ -504,10 +555,43 @@ pub fn list_generations(profile: &Path) -> Result<Vec<Generation>> {
             created,
             version,
             kernel,
+            same_as: None,
         });
     }
     generations.sort_by_key(|g| std::cmp::Reverse(g.number));
+    mark_repeated(&mut generations);
     Ok(generations)
+}
+
+/// Going back adds a generation with a closure that exists already; note which one.
+fn mark_repeated(generations: &mut [Generation]) {
+    let mut first: HashMap<PathBuf, u64> = HashMap::new();
+    for generation in generations.iter() {
+        first
+            .entry(generation.store_path.clone())
+            .and_modify(|number| *number = generation.number.min(*number))
+            .or_insert(generation.number);
+    }
+    for generation in generations {
+        generation.same_as = first
+            .get(&generation.store_path)
+            .copied()
+            .filter(|number| *number < generation.number);
+    }
+}
+
+/// The generation to go back to when none is named.
+///
+/// Going back adds a new generation, so the one numbered just below may be the very
+/// system that was left. What counts is what came before the current closure first
+/// appeared; doing this repeatedly goes further back instead of back and forth.
+pub fn previous_generation(generations: &[Generation]) -> Option<&Generation> {
+    let current = generations.iter().find(|g| g.current)?;
+    let first = current.same_as.unwrap_or(current.number);
+    generations
+        .iter()
+        .filter(|g| g.number < first)
+        .max_by_key(|g| g.number)
 }
 
 /// What a cleanup will remove.
@@ -681,8 +765,10 @@ pub fn execute_clean(plan: &CleanPlan) -> Result<()> {
     )?;
 
     if !plan.system.is_empty() {
-        // Boot entries of deleted generations would point at collected paths.
-        let switch = Path::new("/run/current-system/bin/switch-to-configuration");
+        // Boot entries of deleted generations would point at collected paths. The script
+        // makes its own system the default, so it has to be that of the profile: the
+        // running one may be older (after `boot`) or temporary (after `test`).
+        let switch = Path::new(SYSTEM_PROFILE).join("bin/switch-to-configuration");
         let mut boot = make_cmd(&switch.display().to_string(), root, elevate);
         boot.arg("boot");
         run_checked(
@@ -1497,7 +1583,34 @@ warning: some warning
         let numbers: Vec<u64> = generations.iter().map(|g| g.number).collect();
         assert_eq!(numbers, [10, 2, 1]);
         assert!(generations[1].current && !generations[0].current);
+        assert!(generations.iter().all(|g| g.same_as.is_none()));
         assert_eq!(generations[0].version.as_deref(), Some("26.11.10"));
+    }
+
+    #[test]
+    fn going_back_repeatedly_never_returns_to_what_was_left() {
+        let dir = crate::test_support::TempDir::new();
+        // 4 went back to 2, 6 went back to 2 again after trying 5.
+        let closures = [(1, "a"), (2, "b"), (3, "c"), (4, "b"), (5, "d"), (6, "b")];
+        for (number, closure) in closures {
+            let store = dir.join(closure);
+            fs::create_dir_all(&store).unwrap();
+            std::os::unix::fs::symlink(&store, dir.join(format!("system-{number}-link"))).unwrap();
+        }
+        let previous = |current: u64| {
+            let link = dir.join("system");
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(format!("system-{current}-link"), &link).unwrap();
+            let generations = list_generations(&link).unwrap();
+            previous_generation(&generations).map(|g| g.number)
+        };
+        assert_eq!(previous(6), Some(1));
+        assert_eq!(previous(5), Some(4));
+        assert_eq!(previous(3), Some(2));
+        assert_eq!(previous(1), None);
+        let generations = list_generations(&dir.join("system")).unwrap();
+        let repeated: Vec<Option<u64>> = generations.iter().map(|g| g.same_as).collect();
+        assert_eq!(repeated, [Some(2), None, Some(2), None, None, None]);
     }
 
     #[test]
@@ -1511,6 +1624,7 @@ warning: some warning
             booted: false,
             version: None,
             kernel: None,
+            same_as: None,
         };
         let now = 100 * 86_400;
         let generations = [

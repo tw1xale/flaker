@@ -1,3 +1,31 @@
+# ❄️ Flaker v0.5.0
+
+Going back to an earlier generation now lasts.
+
+### New
+- **The configuration goes back with the system.** After a rollback (`a` in History, `flaker rollback`) Flaker offers to bring the files back to the commit that generation was built from, as a new commit on top. Until now only the system went back, so the next rebuild applied again what had just been undone. Nothing is rewritten, and uncommitted changes are never overwritten.
+- **`flaker restore [REV]`** does the same later, or for any commit. When the system went back and the configuration did not, the Home tab says so and offers it, and build reviews list the undone commits the build contains again.
+- `flaker rollback` without a number goes back to what was in use before the current system first appeared. Repeating it goes further back instead of back and forth.
+- Generations that are the same system as an earlier one are marked `= N`.
+- Long messages, the key list and confirmations scroll, and long lines wrap with their indentation.
+
+### Changed
+- Options a command does not take are errors instead of being ignored: `flaker switch --dry-run` used to switch. `flaker build` shows what would change.
+- `FLAKER_TARGET`, `FLAKE_TARGET`, `FLAKER_DIR`, `FLAKE_DIR` and `NH_FLAKE` all win over the configuration file, in this order, and empty ones count as unset.
+
+### Fixed
+- Going back to a generation recorded the current commit for it, so History showed the wrong commit from then on.
+- `switch` after `test` was skipped as already active, and the next reboot dropped the change.
+- Cleaning refreshed the boot menu from the running system, which undid an earlier `boot` or made a `test` permanent.
+- With a `nixos-rebuild` without `--store-path`, going back or building a commit activated the working tree instead of what was reviewed.
+- Configurations in a subdirectory of a Git repository: status, commits, `--rev` and lock comparisons work, and other files of the repository are left alone.
+- Flaker no longer ends with `nom` when that stops early.
+- MCP: `apply` commands name the Home Manager configuration, host, commit and nix arguments the server works with, and `commit` accepts short hashes and names such as `HEAD~1`.
+- An update in the interface continues with a warning when the remote cannot be reached.
+- After a failed build, Flaker says that `flake.lock` stays updated and how to undo that.
+
+---
+
 # ❄️ Flaker v0.4.0
 
 Flaker now focuses on the NixOS desktop it runs on.

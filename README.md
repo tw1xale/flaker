@@ -50,8 +50,13 @@ with Git that stays out of the way until you want it.
   and new revision, date, and a GitHub compare link. Update all inputs or only marked ones.
 - **Generations that know their commit.** Flaker records which commit (and
   whether the tree was dirty) produced each activated closure, so the generation
-  list shows `908 · d542474 telegram from unstable`. Roll back to a generation,
-  or rebuild and switch to the commit that built it.
+  list shows `908 · d542474 telegram from unstable`.
+- **Going back means going back.** After activating an earlier generation Flaker
+  offers to bring the configuration's files back to its commit too, as a new
+  commit on top — nothing is rewritten or lost, and uncommitted work is never
+  touched. Otherwise the next rebuild would quietly apply again what you just
+  undid; if you decline, the Home tab and every build review say so, and
+  `flaker restore` does it later.
 - **Build any commit without touching your checkout** (`flaker diff HEAD~3`,
   `flaker switch --rev v1.2`) — the tree is built from `git+file://…?rev=…`.
 - **Git is optional.** Flaker never commits silently by default: after a
@@ -90,7 +95,11 @@ flaker build                   build and show what would change
 flaker update [input...]       update inputs, show the lock changes
 flaker diff [rev [rev]]        package changes of the tree, a commit, or two commits
 flaker gens                    generations with their commits
-flaker rollback [gen]          activate the previous (or given) generation
+flaker rollback [gen]          go back to what was in use before (or to the given
+                               generation); offers to bring the configuration along
+    --restore, --no-restore    decide that without being asked
+flaker restore [rev]           bring the configuration's files back to the commit the
+                               system was built from (or to rev), as a new commit
 flaker clean [-k N] [-K 7d] [--gcroots] [--optimise] [-n]
 flaker search <query>          search packages (--local: offline, -o: options)
 flaker option <query>          search NixOS and Home Manager options
@@ -111,7 +120,7 @@ the right; the bottom line shows the keys that apply.
 | Home     | what this computer needs: failed services, a pending reboot, changes to apply, update age, free space | `⏎` does what the card says |
 | Updates  | flake inputs with their age and locked revision              | `␣` mark, `u` update, `U` update and apply |
 | Software | installed software grouped into applications, command-line tools, fonts, themes and system parts; applications show their launcher name and description | `[` `]` jump between groups, `/` find more, `e` edit the configuration |
-| History  | generations with the commit and changes that built them      | `⏎` compare, `a` go back to it, `o` rebuild its commit |
+| History  | generations with the commit and changes that built them      | `⏎` compare, `a` go back to it and its configuration, `o` rebuild its commit |
 | Changes  | uncommitted edits with diffs (Git only)                      | `⏎`/`e` edit, `c` commit              |
 
 Everywhere: `s` apply, `t` try until reboot, `b` apply on next boot, `B` build only,
@@ -181,7 +190,8 @@ Or try it without installing: `nix run github:tw1xale/flaker`.
 
 ## Finding the flake
 
-`--flake`, then `FLAKER_TARGET` / `FLAKER_DIR` / `NH_FLAKE`, then
+`--flake`, then the first of `FLAKER_TARGET`, `FLAKE_TARGET`, `FLAKER_DIR`,
+`FLAKE_DIR` and `NH_FLAKE` that is not empty, then
 `general.flake_target` / `general.flake_dir`, then the first of `.`,
 `~/.config/nixos`, `~/dotfiles/nixos`, `~/dotfiles`, `~/nixos-config`, `~/nixos`
 and `/etc/nixos` that contains `flake.nix`. The configuration matching the

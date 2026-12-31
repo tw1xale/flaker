@@ -7,7 +7,7 @@ use crate::actions::nix::{self, Activation, ClosureDiffItem, DiffKind, Generatio
 use crate::actions::search::Scope;
 use crate::actions::{FlakeContext, Overrides, TargetKind, git};
 use crate::config::{Config, Policy};
-use crate::flow::{self, Built, CommitScope};
+use crate::flow::{self, Built, CommitScope, Restore, Source};
 use crate::term::{self, Tone, paint};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -26,6 +26,28 @@ pub struct RebuildArgs {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateArgs {
     pub inputs: Vec<String>,
+    pub yes: bool,
+    pub commit: Option<bool>,
+    pub message: Option<String>,
+    pub push: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RollbackArgs {
+    /// None goes back to what was in use before the current configuration.
+    pub generation: Option<u64>,
+    /// Bring the configuration's files back too: Some decides without asking.
+    pub restore: Option<bool>,
+    pub yes: bool,
+    pub commit: Option<bool>,
+    pub message: Option<String>,
+    pub push: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreArgs {
+    /// None means the commit the system was built from.
+    pub rev: Option<String>,
     pub yes: bool,
     pub commit: Option<bool>,
     pub message: Option<String>,
@@ -52,10 +74,8 @@ pub enum Command {
     Update(UpdateArgs),
     Diff(Vec<String>),
     Generations,
-    Rollback {
-        generation: Option<u64>,
-        yes: bool,
-    },
+    Rollback(RollbackArgs),
+    Restore(RestoreArgs),
     Clean(CleanArgs),
     Search {
         query: String,
@@ -95,7 +115,11 @@ COMMANDS:
     update [INPUT...]                  Update inputs and show the lock changes
     diff [REV [REV]]                   Package changes: working tree, a commit or two commits
     gens                               List generations with the commits that built them
-    rollback [GEN]                     Activate the previous (or the given) generation
+    rollback [GEN]                     Go back to the generation before the current system, or to
+                                       GEN, and offer to bring the configuration back with it
+            --restore | --no-restore   Bring the files back without asking / leave them
+    restore [REV]                      Bring the configuration's files back to the commit the
+                                       system was built from (or REV), as a new commit
     clean                              Delete old generations and collect garbage
         -k, --keep <N>                 Newest generations to keep (default 3)
         -K, --keep-since <AGE>         Also keep generations younger than AGE (e.g. 7d)
@@ -149,6 +173,75 @@ fn parse_number<T: std::str::FromStr>(flag: &str, value: &str) -> Result<T> {
         .map_err(|_| anyhow::anyhow!("{flag} expects a number, got '{value}'"))
 }
 
+/// The long name of an option that only some commands take; empty for global ones.
+fn canonical(flag: &str) -> &'static str {
+    match flag {
+        "-o" | "--options" => "--options",
+        "--local" => "--local",
+        "-y" | "--yes" => "--yes",
+        "-n" => "-n",
+        "--dry-run" => "--dry-run",
+        "-k" | "--keep" => "--keep",
+        "-K" | "--keep-since" => "--keep-since",
+        "--gcroots" | "--no-gcroots" => "--gcroots",
+        "--optimise" | "--optimize" => "--optimise",
+        "--no-home" => "--no-home",
+        "-u" | "--update" => "--update",
+        "-i" | "--input" | "--update-input" => "--input",
+        "-r" | "--rev" => "--rev",
+        "-m" | "--message" => "--message",
+        "--commit" | "--no-commit" => "--commit",
+        "--push" | "--no-push" => "--push",
+        "--restore" | "--no-restore" => "--restore",
+        _ => "",
+    }
+}
+
+/// Refuse options the command does not take. Ignoring them would be dangerous:
+/// `flaker switch --dry-run` must not switch.
+fn check_options(command: &str, used: &[(&'static str, String)]) -> Result<()> {
+    const COMMIT: [&str; 5] = ["--yes", "--message", "--commit", "-n", "--push"];
+    let own: &[&str] = match command {
+        // The question for help or the version answers everything else.
+        "help" | "version" => return Ok(()),
+        "switch" | "boot" | "test" | "build" => &["--update", "--input", "--rev"],
+        "update" | "up" => &["--update", "--input"],
+        "rollback" => &["--restore"],
+        "clean" => &[
+            "--yes",
+            "-n",
+            "--dry-run",
+            "--keep",
+            "--keep-since",
+            "--gcroots",
+            "--optimise",
+            "--no-home",
+        ],
+        "search" | "option" | "options" => &["--options", "--local"],
+        _ => &[],
+    };
+    let commits = matches!(
+        command,
+        "switch" | "boot" | "test" | "build" | "update" | "up" | "rollback" | "restore"
+    );
+    for (name, written) in used {
+        if name.is_empty() || own.contains(name) || (commits && COMMIT.contains(name)) {
+            continue;
+        }
+        if command == "tui" {
+            bail!("{written} needs a command. Use --help for usage.");
+        }
+        let instead = match (*name, command) {
+            ("--dry-run", "switch" | "boot" | "test" | "build") => {
+                " `flaker build` shows what would change without activating."
+            }
+            _ => " Use --help for usage.",
+        };
+        bail!("{written} does not apply to '{command}'.{instead}");
+    }
+    Ok(())
+}
+
 /// Parse arguments after the program name.
 pub fn parse(args: Vec<String>) -> Result<Cli> {
     let mut overrides = Overrides::default();
@@ -161,6 +254,8 @@ pub fn parse(args: Vec<String>) -> Result<Cli> {
     let mut clean = CleanArgs::default();
     let mut search_options = false;
     let mut search_local = false;
+    let mut restore: Option<bool> = None;
+    let mut used: Vec<(&'static str, String)> = Vec::new();
 
     while let Some(arg) = tokens.items.next() {
         if !arg.starts_with('-') || arg == "-" {
@@ -181,7 +276,8 @@ pub fn parse(args: Vec<String>) -> Result<Cli> {
             }
             _ => (arg.clone(), None),
         };
-        let is_clean = command_name.as_deref() == Some("clean");
+        // Options of single commands; whether the command takes them is checked below.
+        used.push((canonical(&flag), arg.clone()));
         match flag.as_str() {
             "-h" | "--help" => command_name = Some("help".to_string()),
             "-V" | "--version" => command_name = Some("version".to_string()),
@@ -197,7 +293,11 @@ pub fn parse(args: Vec<String>) -> Result<Cli> {
                 rebuild.yes = true;
                 clean.yes = true;
             }
-            "-n" if is_clean => clean.dry_run = true,
+            // -n is --dry-run for clean and --no-commit for everything else.
+            "-n" => {
+                clean.dry_run = true;
+                rebuild.commit = Some(false);
+            }
             "--dry-run" => clean.dry_run = true,
             "-k" | "--keep" => {
                 clean.keep = Some(parse_number(&flag, &tokens.value(&flag, inline)?)?)
@@ -223,9 +323,11 @@ pub fn parse(args: Vec<String>) -> Result<Cli> {
             "-r" | "--rev" => rebuild.rev = Some(tokens.value(&flag, inline)?),
             "-m" | "--message" => rebuild.message = Some(tokens.value(&flag, inline)?),
             "--commit" => rebuild.commit = Some(true),
-            "-n" | "--no-commit" => rebuild.commit = Some(false),
+            "--no-commit" => rebuild.commit = Some(false),
             "--push" => rebuild.push = Some(true),
             "--no-push" => rebuild.push = Some(false),
+            "--restore" => restore = Some(true),
+            "--no-restore" => restore = Some(false),
             _ => bail!("Unknown option '{arg}'. Use --help for usage."),
         }
     }
@@ -238,12 +340,16 @@ pub fn parse(args: Vec<String>) -> Result<Cli> {
         }
     };
     let name = command_name.unwrap_or_else(|| "tui".to_string());
+    check_options(&name, &used)?;
     let command = match name.as_str() {
         "tui" => Command::Tui,
         "help" => Command::Help,
         "version" => Command::Version,
         "switch" | "boot" | "test" | "build" => {
             no_positional(&name, &positional)?;
+            if rebuild.rev.is_some() && rebuild.update.is_some() {
+                bail!("--rev builds a commit as it is; it cannot be combined with an update");
+            }
             rebuild.mode = match name.as_str() {
                 "switch" => Some(Activation::Switch),
                 "boot" => Some(Activation::Boot),
@@ -279,10 +385,28 @@ pub fn parse(args: Vec<String>) -> Result<Cli> {
                 [number] => Some(parse_number("rollback", number)?),
                 _ => bail!("'rollback' takes one generation number"),
             };
-            Command::Rollback {
+            Command::Rollback(RollbackArgs {
                 generation,
+                restore,
                 yes: rebuild.yes,
-            }
+                commit: rebuild.commit,
+                message: rebuild.message,
+                push: rebuild.push,
+            })
+        }
+        "restore" => {
+            let rev = match positional.as_slice() {
+                [] => None,
+                [rev] => Some(rev.clone()),
+                _ => bail!("'restore' takes one revision"),
+            };
+            Command::Restore(RestoreArgs {
+                rev,
+                yes: rebuild.yes,
+                commit: rebuild.commit,
+                message: rebuild.message,
+                push: rebuild.push,
+            })
         }
         "clean" => {
             no_positional(&name, &positional)?;
@@ -408,11 +532,15 @@ pub fn print_built(built: &Built) {
         paint("Built", Tone::Bold),
         paint(&built.path.display().to_string(), Tone::Dim)
     );
+    if !built.brings_back.is_empty() {
+        term::warn(
+            "The system went back earlier, the configuration did not. This build also contains:",
+        );
+        print_commits(&built.brings_back);
+    }
     match &built.diff {
         Err(error) => term::warn(&format!("No package comparison: {error}")),
-        Ok(diff) if diff.is_identical_closure => {
-            term::info("Identical to what is active now — nothing to activate");
-        }
+        Ok(diff) if diff.is_identical_closure => term::info(built.identical_text()),
         Ok(diff) if diff.items.is_empty() => term::info("No package changes"),
         Ok(diff) => {
             let count = |kind| diff.items.iter().filter(|i| i.kind == kind).count();
@@ -437,7 +565,16 @@ pub fn print_built(built: &Built) {
     println!();
 }
 
-/// Offer `git add -N` for files Nix would ignore. Returns false when the user stops.
+fn print_commits(commits: &[git::Commit]) {
+    for commit in commits.iter().take(20) {
+        println!("    {}", commit.line());
+    }
+    if commits.len() > 20 {
+        println!("    … and {} more", commits.len().saturating_sub(20));
+    }
+}
+
+/// Offer `git add -N` for files Nix would ignore.
 fn track_new_files(ctx: &FlakeContext, config: &Config, yes: bool) -> Result<()> {
     if !config.git.track_new_files {
         return Ok(());
@@ -552,15 +689,17 @@ fn offer_commit(
         }
     };
     match flow::commit(ctx, &message, scope, activated)? {
-        Some(head) => term::success(&format!(
-            "Committed {}",
-            head.chars().take(7).collect::<String>()
-        )),
+        Some(head) => committed(ctx, config, choice, &head),
         None => {
             term::info("Nothing to commit");
-            return Ok(());
+            Ok(())
         }
     }
+}
+
+/// Report a new commit and offer to push it.
+fn committed(ctx: &FlakeContext, config: &Config, choice: GitChoice<'_>, head: &str) -> Result<()> {
+    term::success(&format!("Committed {}", git::short(head)));
     if git::has_remote(&ctx.flake_dir)?
         && decide(choice.push, config.git.push, choice.yes, "Push?")?
     {
@@ -570,7 +709,99 @@ fn offer_commit(
     Ok(())
 }
 
+/// Offer to make the configuration's files those of `commit` again. Returns false when
+/// uncommitted changes are in the way.
+fn offer_restore(
+    ctx: &FlakeContext,
+    config: &Config,
+    commit: &str,
+    label: &str,
+    restore: Option<bool>,
+    choice: GitChoice<'_>,
+) -> Result<bool> {
+    let undone = match flow::plan_restore(ctx, commit)? {
+        Restore::Matches => {
+            term::success(&format!("The configuration matches {label}"));
+            return Ok(true);
+        }
+        Restore::Blocked(files) => {
+            term::warn(&format!(
+                "The configuration was not brought back to {label}: these changes would be lost"
+            ));
+            for file in files.iter().take(20) {
+                println!("    {file}");
+            }
+            if files.len() > 20 {
+                println!("    … and {} more", files.len().saturating_sub(20));
+            }
+            term::info(
+                "The next rebuild applies the configuration as it is. Commit or discard the \
+                 changes, then run `flaker restore`",
+            );
+            return Ok(false);
+        }
+        Restore::Ready(undone) => undone,
+    };
+    // Without a commit the files change but the history does not mention it.
+    let with_commit = choice.commit.unwrap_or(config.git.commit != Policy::Never);
+    println!();
+    if undone.is_empty() {
+        println!("The configuration is not at {label}.");
+    } else {
+        println!(
+            "{}",
+            paint(
+                &format!("The configuration still contains what {label} does not"),
+                Tone::Bold
+            )
+        );
+        print_commits(&undone);
+    }
+    println!("If it stays like this, the next rebuild applies it again.");
+    let question = format!(
+        "Bring the configuration back to {label} ({})?",
+        if with_commit {
+            "as a new commit; the history keeps everything"
+        } else {
+            "left uncommitted"
+        }
+    );
+    let wanted = match restore {
+        Some(wanted) => wanted,
+        None => ask(&question, choice.yes, true)?,
+    };
+    if !wanted {
+        term::info("The configuration was left alone; `flaker restore` brings it back later");
+        return Ok(true);
+    }
+    let message = choice.message.map_or_else(
+        || flow::restore_message(&ctx.target.name, commit, label, &undone),
+        str::to_string,
+    );
+    match flow::restore(ctx, commit, with_commit.then_some(message.as_str()))? {
+        Some(head) => committed(ctx, config, choice, &head)?,
+        None => term::success(&format!(
+            "The configuration is back at {label}, uncommitted"
+        )),
+    }
+    Ok(true)
+}
+
+/// Home Manager has no boot menu and nothing temporary. Say so before a long build.
+fn check_mode(ctx: &FlakeContext, mode: Option<Activation>) -> Result<()> {
+    if let Some(mode @ (Activation::Boot | Activation::Test)) = mode
+        && ctx.target.kind == TargetKind::Home
+    {
+        bail!(
+            "'{}' is for NixOS; Home Manager configurations can only be switched",
+            mode.verb()
+        );
+    }
+    Ok(())
+}
+
 fn rebuild(ctx: &FlakeContext, config: &Config, args: &RebuildArgs) -> Result<()> {
+    check_mode(ctx, args.mode)?;
     let lock_changes = match &args.update {
         Some(inputs) => update_step(ctx, config, inputs, args.yes)?,
         None => Vec::new(),
@@ -588,9 +819,7 @@ fn rebuild(ctx: &FlakeContext, config: &Config, args: &RebuildArgs) -> Result<()
         if lock_changes.is_empty() {
             term::info("Not built");
         } else {
-            term::info(
-                "Not built. flake.lock stays updated: build later, or undo with `git restore flake.lock`",
-            );
+            term::info(&format!("Not built. {}", flow::undo_update_hint(ctx)));
         }
         return Ok(());
     }
@@ -599,7 +828,7 @@ fn rebuild(ctx: &FlakeContext, config: &Config, args: &RebuildArgs) -> Result<()
 
     let mut activated = None;
     if let Some(mode) = args.mode {
-        if built.is_identical() && mode != Activation::Boot {
+        if built.nothing_to_do(mode) {
             term::info("Already active; skipping activation");
         } else if ask(
             &format!("Activate {} ({})?", built.target.display(), mode.describe()),
@@ -616,8 +845,20 @@ fn rebuild(ctx: &FlakeContext, config: &Config, args: &RebuildArgs) -> Result<()
             return Ok(());
         }
     }
+    if let (Source::Commit(rev), Some(Activation::Switch | Activation::Boot)) =
+        (&built.source, args.mode)
+        && !git::since(&ctx.flake_dir, rev).is_ok_and(|since| since.matches)
+    {
+        term::info(&format!(
+            "The configuration's files were not touched: the next rebuild applies them again. \
+             `flaker restore {}` makes them match",
+            git::short(rev)
+        ));
+    }
     // A plain build only previews; commits follow activations and lock updates.
-    if built.rev.is_none() && (activated.is_some() || !built.lock_changes.is_empty()) {
+    if built.source == Source::WorkingTree
+        && (activated.is_some() || !built.lock_changes.is_empty())
+    {
         let suggested =
             flow::suggested_message(Some(&built), &built.lock_changes, &ctx.target.name);
         offer_commit(
@@ -683,17 +924,8 @@ fn diff(ctx: &FlakeContext, config: &Config, revs: &[String]) -> Result<()> {
 
 /// `flake.lock` as of a commit; empty when the file did not exist.
 fn lock_at(ctx: &FlakeContext, rev: &str) -> crate::actions::lock::Lock {
-    let spec = format!("{rev}:flake.lock");
-    std::process::Command::new("git")
-        .args(["-c", &format!("safe.directory={}", ctx.flake_dir.display())])
-        .args(["show", &spec])
-        .current_dir(&ctx.flake_dir)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| {
-            crate::actions::lock::parse_lock(&String::from_utf8_lossy(&output.stdout)).ok()
-        })
+    git::file_at(&ctx.flake_dir, rev, "flake.lock")
+        .and_then(|content| crate::actions::lock::parse_lock(&content).ok())
         .unwrap_or_default()
 }
 
@@ -732,8 +964,12 @@ pub fn generation_line(
             })
         })
         .unwrap_or_default();
+    let repeated = generation
+        .same_as
+        .map(|number| paint(&format!("  = {number}"), Tone::Dim))
+        .unwrap_or_default();
     format!(
-        "{marker} {:>5}  {date}  {:<24} {:<10} {commit}",
+        "{marker} {:>5}  {date}  {:<24} {:<10} {commit}{repeated}",
         generation.number,
         generation.version.as_deref().unwrap_or(""),
         generation.kernel.as_deref().unwrap_or("")
@@ -752,37 +988,90 @@ fn generations(ctx: &FlakeContext) -> Result<()> {
     Ok(())
 }
 
-fn rollback(ctx: &FlakeContext, generation: Option<u64>, yes: bool) -> Result<()> {
+fn rollback(ctx: &FlakeContext, config: &Config, args: &RollbackArgs) -> Result<()> {
     let generations = nix::list_generations(&profile_for(ctx.target.kind)?)?;
-    let current = generations.iter().find(|g| g.current).map(|g| g.number);
-    let chosen = match generation {
-        Some(number) => generations.iter().find(|g| g.number == number),
-        None => generations
+    let chosen = match args.generation {
+        Some(number) => generations
             .iter()
-            .find(|g| current.is_some_and(|current| g.number < current)),
-    }
-    .context("No such generation to roll back to")?;
-    let before = nix::current_closure(ctx.target.kind);
-    let built = Built {
-        target: ctx.target.clone(),
-        path: chosen.store_path.clone(),
-        rev: None,
-        diff: match &before {
-            Some(before) => flow::compare(before, &chosen.store_path, &ctx.target),
-            None => Err("Nothing is active".to_string()),
-        },
-        lock_changes: Vec::new(),
+            .find(|g| g.number == number)
+            .with_context(|| format!("There is no generation {number}; see `flaker gens`"))?,
+        None => nix::previous_generation(&generations).context(
+            "Nothing older than the current configuration is left; \
+             name a generation from `flaker gens`",
+        )?,
     };
+    let journal = crate::state::load();
+    let entry = journal.get(&chosen.store_path.display().to_string());
+    let built = flow::from_generation(&ctx.target, chosen, entry);
     print_built(&built);
-    if ask(
+    if built.nothing_to_do(Activation::Switch) {
+        term::info(&format!("Generation {} is already active", chosen.number));
+    } else if ask(
         &format!("Switch to generation {}?", chosen.number),
-        yes,
+        args.yes,
         true,
     )? {
         match flow::activate(ctx, &built, Activation::Switch)? {
             Some(warning) => term::warn(&warning),
             None => term::success(&format!("Generation {} is active", chosen.number)),
         }
+    } else {
+        return Ok(());
+    }
+    if !ctx.is_git || args.restore == Some(false) {
+        return Ok(());
+    }
+    let label = format!("generation {}", chosen.number);
+    let Source::Generation {
+        commit: Some(commit),
+        ..
+    } = &built.source
+    else {
+        term::warn(&format!(
+            "No commit describes {label}, so the configuration stays as it is: \
+             the next rebuild applies it again"
+        ));
+        return Ok(());
+    };
+    let choice = GitChoice {
+        commit: args.commit,
+        push: args.push,
+        message: args.message.as_deref(),
+        yes: args.yes,
+    };
+    // The system is back either way; the files are a second step that may not be possible.
+    offer_restore(ctx, config, commit, &label, args.restore, choice)
+        .context("The system went back, but the configuration did not")?;
+    Ok(())
+}
+
+fn restore(ctx: &FlakeContext, config: &Config, args: &RestoreArgs) -> Result<()> {
+    if !ctx.is_git {
+        bail!(
+            "{} is not a Git checkout, so there is nothing to bring back",
+            ctx.flake_dir.display()
+        );
+    }
+    let commit = match &args.rev {
+        Some(rev) => git::resolve(&ctx.flake_dir, rev)?,
+        None => {
+            let journal = crate::state::load();
+            flow::default_entry(&journal, ctx.target.kind)
+                .filter(|entry| !entry.dirty)
+                .and_then(|entry| entry.commit.clone())
+                .context(
+                    "No commit describes the current system; name one: `flaker restore <REV>`",
+                )?
+        }
+    };
+    let choice = GitChoice {
+        commit: args.commit,
+        push: args.push,
+        message: args.message.as_deref(),
+        yes: args.yes,
+    };
+    if !offer_restore(ctx, config, &commit, &git::short(&commit), None, choice)? {
+        bail!("The configuration was not changed");
     }
     Ok(())
 }
@@ -920,7 +1209,8 @@ pub fn run(cli: Cli, config: &Config) -> Result<()> {
         Command::Update(args) => update(&ctx, config, args),
         Command::Diff(revs) => diff(&ctx, config, revs),
         Command::Generations => generations(&ctx),
-        Command::Rollback { generation, yes } => rollback(&ctx, *generation, *yes),
+        Command::Rollback(args) => rollback(&ctx, config, args),
+        Command::Restore(args) => restore(&ctx, config, args),
         Command::Clean(args) => clean(config, args),
         Command::Search {
             query,
@@ -1033,12 +1323,64 @@ mod tests {
         );
         assert_eq!(
             parse_str("rollback 41").unwrap().command,
-            Command::Rollback {
+            Command::Rollback(RollbackArgs {
                 generation: Some(41),
-                yes: false
-            }
+                ..RollbackArgs::default()
+            })
+        );
+        assert_eq!(
+            parse_str("rollback -y --no-restore").unwrap().command,
+            Command::Rollback(RollbackArgs {
+                restore: Some(false),
+                yes: true,
+                ..RollbackArgs::default()
+            })
+        );
+        assert_eq!(
+            parse_str("restore HEAD~2 -n").unwrap().command,
+            Command::Restore(RestoreArgs {
+                rev: Some("HEAD~2".to_string()),
+                commit: Some(false),
+                ..RestoreArgs::default()
+            })
         );
         assert!(parse_str("rollback latest").is_err());
+    }
+
+    #[test]
+    fn options_of_other_commands_are_refused_instead_of_ignored() {
+        for line in [
+            "switch --dry-run -y",
+            "update --dry-run",
+            "rollback --dry-run",
+            "gens -y",
+            "clean --commit",
+            "restore --restore",
+            "diff -r HEAD",
+            "search --push x",
+            "-y",
+            "switch -u -r HEAD",
+        ] {
+            assert!(parse_str(line).is_err(), "{line}");
+        }
+        let error = parse_str("switch --dry-run").unwrap_err().to_string();
+        assert!(error.contains("flaker build"), "{error}");
+        assert_eq!(
+            parse_str("switch --dry-run --help").unwrap().command,
+            Command::Help
+        );
+    }
+
+    #[test]
+    fn short_n_depends_on_the_command_wherever_it_stands() {
+        let Command::Clean(args) = parse_str("-n clean -y").unwrap().command else {
+            panic!("expected clean");
+        };
+        assert!(args.dry_run);
+        let Command::Rebuild(args) = parse_str("-n switch").unwrap().command else {
+            panic!("expected rebuild");
+        };
+        assert_eq!(args.commit, Some(false));
     }
 
     #[test]

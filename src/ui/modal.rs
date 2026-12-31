@@ -4,14 +4,16 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::Modifier,
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use tui_input::Input;
 
-use super::{centered, clamp_u16, style};
+use super::{centered, clamp_u16, style, wrap};
+use crate::actions::git;
 use crate::actions::nix::{ClosureDiffItem, DiffKind};
 use crate::actions::search::Scope;
 use crate::app::{App, CommitDialog, Modal, Review};
+use crate::flow::Source;
 
 fn frame_block(title: &str, border: ratatui::style::Style) -> Block<'static> {
     Block::default()
@@ -110,7 +112,7 @@ pub fn item_line(item: &ClosureDiffItem) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_review(frame: &mut Frame, area: Rect, review: &Review) {
+fn draw_review(frame: &mut Frame, area: Rect, app: &App, review: &Review) {
     let built = &review.built;
     let mut header: Vec<Line> = Vec::new();
     for change in &built.lock_changes {
@@ -122,8 +124,12 @@ fn draw_review(frame: &mut Frame, area: Rect, review: &Review) {
     match &built.diff {
         Err(error) => header.push(Line::styled(format!(" {error}"), style::warn())),
         Ok(diff) if diff.is_identical_closure => header.push(Line::styled(
-            " Identical to what is active — nothing to activate",
-            style::good(),
+            format!(" {}", built.identical_text()),
+            if built.is_default {
+                style::good()
+            } else {
+                style::warn()
+            },
         )),
         Ok(diff) => {
             let count = |kind| diff.items.iter().filter(|i| i.kind == kind).count();
@@ -150,6 +156,27 @@ fn draw_review(frame: &mut Frame, area: Rect, review: &Review) {
             }
         }
     }
+    if !built.brings_back.is_empty() {
+        const SHOWN: usize = 4;
+        header.push(Line::styled(
+            " ! Also applies again what going back undid:",
+            style::warn(),
+        ));
+        header.extend(
+            built
+                .brings_back
+                .iter()
+                .take(SHOWN)
+                .map(|commit| Line::raw(format!("     {}", commit.line()))),
+        );
+        let more = built.brings_back.len().saturating_sub(SHOWN);
+        if more > 0 {
+            header.push(Line::styled(
+                format!("     … and {more} more"),
+                style::muted(),
+            ));
+        }
+    }
     let items = review.visible_items();
     let popup = centered(
         96.min(area.width.saturating_sub(4)),
@@ -157,14 +184,12 @@ fn draw_review(frame: &mut Frame, area: Rect, review: &Review) {
         area,
     );
     frame.render_widget(Clear, popup);
-    let title = match (&built.rev, review.mode) {
-        (Some(rev), _) => format!(
-            "{} at {}",
-            built.target.display(),
-            rev.chars().take(7).collect::<String>()
-        ),
-        (None, Some(mode)) => format!("{} — ready to {}", built.target.display(), mode.verb()),
-        (None, None) => format!("{} — build result", built.target.display()),
+    let target = built.target.display();
+    let title = match (&built.source, review.mode) {
+        (Source::Commit(rev), _) => format!("{target} at {}", git::short(rev)),
+        (Source::Generation { number, .. }, _) => format!("{target} — generation {number}"),
+        (Source::WorkingTree, Some(mode)) => format!("{target} — ready to {}", mode.verb()),
+        (Source::WorkingTree, None) => format!("{target} — build result"),
     };
     let block = frame_block(&title, style::accent());
     let inner = block.inner(popup);
@@ -186,7 +211,9 @@ fn draw_review(frame: &mut Frame, area: Rect, review: &Review) {
         render_input(frame, filter, &review.filter, "filter packages");
     }
     let visible = usize::from(list.height);
-    let scroll = review.scroll.min(items.len().saturating_sub(visible));
+    let limit = items.len().saturating_sub(visible);
+    app.modal_limit.set(limit);
+    let scroll = review.scroll.min(limit);
     let lines: Vec<Line> = items
         .iter()
         .skip(scroll)
@@ -274,22 +301,39 @@ fn draw_commit(frame: &mut Frame, area: Rect, dialog: &CommitDialog) {
     );
 }
 
+/// A dialog with text. Long lines wrap, and text that does not fit scrolls.
 fn draw_text(
     frame: &mut Frame,
     area: Rect,
+    app: &App,
     title: &str,
     lines: Vec<Line<'static>>,
     border: ratatui::style::Style,
     keys: &[(&str, &str)],
 ) {
-    let popup = dialog_area(area, 76, lines.len().saturating_add(2));
+    const WIDTH: u16 = 76;
+    let inner_width = WIDTH.min(area.width.saturating_sub(4)).saturating_sub(2);
+    let lines = wrap(lines, usize::from(inner_width));
+    let popup = dialog_area(area, WIDTH, lines.len());
     frame.render_widget(Clear, popup);
-    let block = frame_block(title, border);
-    let inner = block.inner(popup);
+    let mut block = frame_block(title, border);
+    let (body, hint) = split(block.inner(popup));
+    let visible = usize::from(body.height);
+    let limit = lines.len().saturating_sub(visible);
+    app.modal_limit.set(limit);
+    let scroll = app.modal_scroll.min(limit);
+    let mut keys = keys.to_vec();
+    if limit > 0 {
+        let last = scroll.saturating_add(visible).min(lines.len());
+        block = block.title_bottom(
+            Line::styled(format!(" {last}/{} ", lines.len()), style::muted()).right_aligned(),
+        );
+        keys.insert(0, ("j/k", "scroll"));
+    }
     frame.render_widget(block, popup);
-    let (body, hint) = split(inner);
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
-    frame.render_widget(Paragraph::new(hints(keys)), hint);
+    let shown: Vec<Line> = lines.into_iter().skip(scroll).take(visible).collect();
+    frame.render_widget(Paragraph::new(shown), body);
+    frame.render_widget(Paragraph::new(hints(&keys)), hint);
 }
 
 const HELP: &[(&str, &str)] = &[
@@ -310,7 +354,10 @@ const HELP: &[(&str, &str)] = &[
     ("B", "build and review only"),
     ("u · U", "update inputs (marked or all) · and apply"),
     ("␣", "mark an input (Updates)"),
-    ("a", "go back to the selected generation (History)"),
+    (
+        "a",
+        "go back to a generation, and its configuration (History)",
+    ),
     ("o · d", "rebuild / compare the commit of a generation"),
     ("x", "clean old generations and free space"),
     ("/", "find software; tab in the prompt: options"),
@@ -359,13 +406,14 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, modal: &Modal) {
             draw_text(
                 frame,
                 area,
+                app,
                 &confirm.title,
                 lines,
                 border,
                 &[("y", "yes"), ("n", "no")],
             );
         }
-        Modal::Review(review) => draw_review(frame, area, review),
+        Modal::Review(review) => draw_review(frame, area, app, review),
         Modal::LockReview(changes) => {
             let mut lines = Vec::new();
             for change in changes {
@@ -385,6 +433,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, modal: &Modal) {
             draw_text(
                 frame,
                 area,
+                app,
                 "flake.lock updated",
                 lines,
                 style::special(),
@@ -492,18 +541,16 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, modal: &Modal) {
         Modal::Message { title, text, error } => {
             let border = if *error { style::bad() } else { style::good() };
             let lines = text.lines().map(|l| Line::raw(format!(" {l}"))).collect();
-            draw_text(frame, area, title, lines, border, &[("any key", "close")]);
+            draw_text(frame, area, app, title, lines, border, &[("esc", "close")]);
         }
-        Modal::Help(scroll) => {
-            let lines: Vec<Line> = help_lines().into_iter().skip(*scroll).collect();
-            draw_text(
-                frame,
-                area,
-                "Keys",
-                lines,
-                style::accent(),
-                &[("j/k", "scroll"), ("esc", "close")],
-            );
-        }
+        Modal::Help => draw_text(
+            frame,
+            area,
+            app,
+            "Keys",
+            help_lines(),
+            style::accent(),
+            &[("esc", "close")],
+        ),
     }
 }

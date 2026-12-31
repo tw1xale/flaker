@@ -10,7 +10,6 @@ use ratatui::{
     text::{Line, Span},
     widgets::{
         Block, Borders, Clear, HighlightSpacing, List, ListItem, ListState, Padding, Paragraph,
-        Wrap,
     },
 };
 use std::sync::OnceLock;
@@ -314,6 +313,14 @@ fn item_lines(app: &App) -> Vec<ListItem<'static>> {
                     Span::styled(marker, marker_style),
                     Span::styled(format!("{:>4}", generation.number), style::bold()),
                     Span::styled(format!(" {age:>4} "), style::muted()),
+                    Span::styled(
+                        // Before the title, which may be cut off.
+                        generation
+                            .same_as
+                            .map(|number| format!("= {number} "))
+                            .unwrap_or_default(),
+                        style::info(),
+                    ),
                     Span::raw(linked),
                 ]))
             })
@@ -443,11 +450,17 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
         .border_style(style::muted())
         .padding(Padding::new(1, 2, 0, 0))
         .title(Line::styled(format!("  {title}"), style::bold()));
-    let paragraph = Paragraph::new(app.detail.clone())
-        .block(block)
-        .wrap(Wrap { trim: false })
-        .scroll((clamp_u16(app.detail_scroll), 0));
-    frame.render_widget(paragraph, area);
+    let inner = block.inner(area);
+    let visible = usize::from(inner.height);
+    let lines = wrap(app.detail.clone(), usize::from(inner.width));
+    let limit = lines.len().saturating_sub(visible);
+    app.detail_limit.set(limit);
+    let shown: Vec<Line> = lines
+        .into_iter()
+        .skip(app.detail_scroll.min(limit))
+        .take(visible)
+        .collect();
+    frame.render_widget(Paragraph::new(shown).block(block), area);
 }
 
 /// Key hints relevant to the selected section.
@@ -525,6 +538,84 @@ fn draw_actions(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+/// Break lines that are wider than `width` at spaces, or inside words that are too long.
+/// Continuations keep the indentation, so the number of rows is known before drawing.
+pub fn wrap(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .flat_map(|line| wrap_line(line, width))
+        .collect()
+}
+
+fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    if width == 0 || line.width() <= width {
+        return vec![line];
+    }
+    let cells: Vec<(&str, Style)> = line
+        .spans
+        .iter()
+        .flat_map(|span| span.content.graphemes(true).map(|g| (g, span.style)))
+        .collect();
+    let indent = cells
+        .iter()
+        .take_while(|(g, _)| *g == " ")
+        .count()
+        .min(width.saturating_sub(2) / 2);
+    let mut rows = Vec::new();
+    let mut rest = cells.as_slice();
+    let mut margin = 0;
+    while !rest.is_empty() {
+        let room = width.saturating_sub(margin).max(1);
+        // The longest start that fits; a character wider than the room still advances.
+        let mut end = 0usize;
+        let mut used = 0usize;
+        for (g, _) in rest {
+            used = used.saturating_add(g.width());
+            if used > room && end > 0 {
+                break;
+            }
+            end = end.saturating_add(1);
+        }
+        let (row, next) = if end >= rest.len() {
+            (rest, &[][..])
+        } else {
+            let (head, tail) = rest.split_at(end);
+            let after_space = tail.first().is_some_and(|(g, _)| *g == " ");
+            let text_starts = head.iter().take_while(|(g, _)| *g == " ").count();
+            let space = head
+                .iter()
+                .rposition(|(g, _)| *g == " ")
+                .filter(|at| !after_space && *at > text_starts);
+            let cut = space.map_or(end, |at| at.saturating_add(1));
+            let (head, tail) = rest.split_at(cut);
+            let spaces = tail.iter().take_while(|(g, _)| *g == " ").count();
+            (head, tail.get(spaces..).unwrap_or_default())
+        };
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if margin > 0 {
+            spans.push(Span::raw(" ".repeat(margin)));
+        }
+        for (g, style) in row {
+            match spans.last_mut() {
+                Some(span) if span.style == *style => {
+                    span.content.to_mut().push_str(g);
+                }
+                _ => spans.push(Span::styled((*g).to_string(), *style)),
+            }
+        }
+        rows.push(Line {
+            style: line.style,
+            alignment: line.alignment,
+            spans,
+        });
+        rest = next;
+        margin = indent;
+    }
+    rows
+}
+
 /// Slices a string based on terminal display column boundaries rather than Unicode scalar values.
 ///
 /// Ensures that horizontal scrolling in input fields handles multi-column characters
@@ -572,6 +663,47 @@ pub fn slice_by_column_width(text: &str, scroll_col: usize, max_col_width: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wrapped(text: &str, width: usize) -> Vec<String> {
+        wrap(vec![Line::raw(text.to_string())], width)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn lines_wrap_at_spaces_and_keep_their_indentation() {
+        assert_eq!(wrapped("short", 10), ["short"]);
+        assert_eq!(wrapped("", 10), [""]);
+        assert_eq!(wrapped("one two three", 8), ["one two ", "three"]);
+        assert_eq!(wrapped("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrapped("  one two three", 9), ["  one two", "  three"]);
+        assert_eq!(wrapped("/nix/store/abc", 6), ["/nix/s", "tore/a", "bc"]);
+        assert_eq!(wrapped("  /nix/store", 8), ["  /nix/s", "  tore"]);
+        assert_eq!(wrapped("界界界", 4), ["界界", "界"]);
+        assert_eq!(wrapped("界界", 1), ["界", "界"]);
+        assert_eq!(wrapped("anything", 0), ["anything"]);
+        for width in 1..30 {
+            let text = "    a long line with /some/path/that/does/not/fit and 界界 words";
+            let rows = wrapped(text, width);
+            assert!(width < 2 || rows.iter().all(|row| Line::raw(row).width() <= width));
+            let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+            assert_eq!(squeeze(&rows.concat()), squeeze(text), "width {width}");
+        }
+    }
+
+    #[test]
+    fn wrapping_keeps_styles() {
+        let line = Line::from(vec![
+            Span::styled("bold ", style::bold()),
+            Span::raw("and plain text"),
+        ])
+        .style(style::bad());
+        let rows = wrap(vec![line], 9);
+        assert_eq!(rows[0].spans[0].style, style::bold());
+        assert!(rows.iter().all(|row| row.style == style::bad()));
+        assert_eq!(rows.len(), 3);
+    }
 
     #[test]
     fn test_slice_by_column_width_ascii() {

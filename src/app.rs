@@ -5,6 +5,7 @@
 use crate::dashboard::{Card, CardAction, Package};
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent};
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use tui_input::Input;
@@ -15,7 +16,7 @@ use crate::actions::nix::{self, Activation, CleanPlan, Generation, SearchHit};
 use crate::actions::search::{Found, Scope};
 use crate::actions::{FlakeContext, Target, TargetKind, git};
 use crate::config::{Config, Policy};
-use crate::flow::{self, Built, CommitScope};
+use crate::flow::{self, Built, CommitScope, Restore, Source};
 
 /// Sections listed in the left column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,12 @@ pub enum Job {
         message: String,
         scope: CommitScope,
         activated: Option<PathBuf>,
+    },
+    /// Make the configuration's files those of a commit again; committed when there is a message.
+    Restore {
+        commit: String,
+        label: String,
+        message: Option<String>,
     },
     Push,
     FetchOnly,
@@ -186,7 +193,7 @@ pub enum Modal {
         text: String,
         error: bool,
     },
-    Help(usize),
+    Help,
 }
 
 /// Short note shown in the action bar until the next key press.
@@ -211,6 +218,10 @@ pub struct App {
     pub section: Section,
     pub cursors: HashMap<&'static str, usize>,
     pub detail_scroll: usize,
+    /// How far the details and the open dialog can scroll, as measured when drawing.
+    pub detail_limit: Cell<usize>,
+    pub modal_scroll: usize,
+    pub modal_limit: Cell<usize>,
     pub detail: Vec<ratatui::text::Line<'static>>,
     pub targets: Vec<Target>,
     pub cards: Vec<Card>,
@@ -248,6 +259,9 @@ impl App {
             section: Section::Home,
             cursors: HashMap::new(),
             detail_scroll: 0,
+            detail_limit: Cell::new(0),
+            modal_scroll: 0,
+            modal_limit: Cell::new(0),
             detail: Vec::new(),
             targets: Vec::new(),
             cards: Vec::new(),
@@ -309,6 +323,8 @@ impl App {
             journal: &self.journal,
             repo: self.repo.as_ref(),
             targets: &self.targets,
+            running: nix::current_closure(self.ctx.target.kind),
+            default: nix::default_closure(self.ctx.target.kind),
         });
         self.clamp_cursors();
         self.update_detail();
@@ -454,6 +470,15 @@ impl App {
     }
 
     fn rebuild(&mut self, mode: Option<Activation>) {
+        if self.ctx.target.kind == TargetKind::Home
+            && matches!(mode, Some(Activation::Boot | Activation::Test))
+        {
+            self.toast = Some(Toast {
+                text: "Home Manager configurations can only be switched (s)".to_string(),
+                error: true,
+            });
+            return;
+        }
         self.start(Request {
             build: true,
             mode,
@@ -485,22 +510,8 @@ impl App {
         let Some(generation) = self.selected_generation().cloned() else {
             return;
         };
-        let target = self.ctx.target.clone();
-        let before = nix::current_closure(target.kind);
-        let diff = match &before {
-            Some(before) => flow::compare(before, &generation.store_path, &target),
-            None => Err("Nothing is active".to_string()),
-        };
-        let built = Built {
-            target,
-            path: generation.store_path.clone(),
-            rev: self
-                .journal_entry(&generation)
-                .filter(|entry| !entry.dirty)
-                .and_then(|entry| entry.commit.clone()),
-            diff,
-            lock_changes: Vec::new(),
-        };
+        let entry = self.journal_entry(&generation);
+        let built = flow::from_generation(&self.ctx.target, &generation, entry);
         self.modal = Some(Modal::Review(Review {
             built: Box::new(built),
             mode: None,
@@ -516,7 +527,7 @@ impl App {
         activated: Option<PathBuf>,
         lock_changes: &[InputChange],
     ) {
-        let built = self.last_built.as_deref().filter(|b| b.rev.is_none());
+        let built = self.last_built.as_deref();
         let suggested = flow::suggested_message(built, lock_changes, &self.ctx.target.name);
         let files = match flow::commit_files(&self.ctx, scope) {
             Ok(files) => files,
@@ -551,7 +562,7 @@ impl App {
             return;
         }
         if self.config.git.commit == Policy::Always {
-            let built = self.last_built.as_deref().filter(|b| b.rev.is_none());
+            let built = self.last_built.as_deref();
             let message = flow::suggested_message(built, lock_changes, &self.ctx.target.name);
             self.pending = Some(Job::Commit {
                 message,
@@ -560,6 +571,120 @@ impl App {
             });
         } else {
             self.open_commit(scope, activated, lock_changes);
+        }
+    }
+
+    /// After the system went back to a commit: ask whether the files follow. Otherwise the
+    /// next rebuild would silently apply again what was just undone.
+    fn offer_restore(&mut self, commit: &str, label: &str) {
+        let plan = match flow::plan_restore(&self.ctx, commit) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.error("The configuration was left as it is", &error);
+                return;
+            }
+        };
+        let undone = match plan {
+            Restore::Matches => {
+                self.toast(format!("The system and the configuration are at {label}"));
+                return;
+            }
+            Restore::Blocked(files) => {
+                let mut lines = vec![
+                    format!(
+                        "The configuration was not brought back to {label}, because these \
+                         uncommitted changes would be lost:"
+                    ),
+                    String::new(),
+                ];
+                lines.extend(files.iter().map(|file| format!("  {file}")));
+                lines.extend([
+                    String::new(),
+                    "The next rebuild applies the configuration as it is. To bring it back, \
+                     commit (c) or discard the changes; the Home tab then offers it again."
+                        .to_string(),
+                ]);
+                self.modal = Some(Modal::Message {
+                    title: "The configuration was left as it is".to_string(),
+                    text: lines.join("\n"),
+                    error: false,
+                });
+                return;
+            }
+            Restore::Ready(undone) => undone,
+        };
+        let with_commit = self.config.git.commit != Policy::Never;
+        let mut lines = Vec::new();
+        if undone.is_empty() {
+            lines.push(format!("The configuration's files are not at {label}."));
+        } else {
+            lines.push(format!(
+                "The configuration still contains what {label} does not:"
+            ));
+            lines.push(String::new());
+            lines.extend(
+                undone
+                    .iter()
+                    .take(12)
+                    .map(|commit| format!("  {}", commit.line())),
+            );
+            if undone.len() > 12 {
+                lines.push(format!("  … and {} more", undone.len().saturating_sub(12)));
+            }
+        }
+        lines.push(String::new());
+        lines.push("If it stays like this, the next rebuild applies it again.".to_string());
+        lines.push(format!(
+            "Bring the files back to {label} too? {}",
+            if with_commit {
+                "This makes a new commit; the history keeps everything."
+            } else {
+                "The change is left uncommitted."
+            }
+        ));
+        let message = with_commit
+            .then(|| flow::restore_message(&self.ctx.target.name, commit, label, &undone));
+        self.modal = Some(Modal::Confirm(Confirm {
+            title: "Bring the configuration back too?".to_string(),
+            lines,
+            yes: Action::Job(Job::Restore {
+                commit: commit.to_string(),
+                label: label.to_string(),
+                message,
+            }),
+            no: Action::Close,
+            danger: false,
+        }));
+    }
+
+    /// What follows once a generation or an older commit is in use.
+    fn follow_back(&mut self, source: &Source) {
+        if !self.ctx.is_git {
+            return;
+        }
+        match source {
+            Source::WorkingTree => {}
+            Source::Commit(rev) => self.offer_restore(rev, &git::short(rev)),
+            Source::Generation {
+                number,
+                commit: Some(commit),
+            } => self.offer_restore(commit, &format!("generation {number}")),
+            Source::Generation {
+                number,
+                commit: None,
+            } => {
+                self.modal = Some(Modal::Message {
+                    title: "The configuration was left as it is".to_string(),
+                    text: format!(
+                        "No commit describes generation {number}: it was not built through \
+                         Flaker, or with uncommitted changes.\n\nThe configuration's files stay \
+                         as they are, so the next rebuild applies them again. To keep this \
+                         system, edit them first (e), or bring back an older commit with \
+                         `flaker restore <commit>`."
+                    ),
+                    error: false,
+                });
+            }
         }
     }
 
@@ -635,7 +760,17 @@ impl App {
     pub fn run_job(&self, job: &Job) -> Result<JobOutput> {
         let ctx = &self.ctx;
         Ok(match job {
-            Job::Fetch(_) | Job::FetchOnly => JobOutput::Status(flow::fetch_status(ctx)?),
+            // Updating works without the remote; only pulling first is not possible.
+            Job::Fetch(_) => match flow::fetch_status(ctx) {
+                Ok(status) => JobOutput::Status(status),
+                Err(error) => {
+                    crate::term::warn(&format!(
+                        "Fetch failed, continuing with the local lock: {error:#}"
+                    ));
+                    JobOutput::Done
+                }
+            },
+            Job::FetchOnly => JobOutput::Status(flow::fetch_status(ctx)?),
             Job::Pull(_) | Job::PullOnly => {
                 git::pull_fast_forward(&ctx.flake_dir, ctx.needs_sudo)?;
                 JobOutput::Done
@@ -688,6 +823,9 @@ impl App {
                 scope,
                 activated,
             } => JobOutput::Committed(flow::commit(ctx, message, *scope, activated.as_deref())?),
+            Job::Restore {
+                commit, message, ..
+            } => JobOutput::Committed(flow::restore(ctx, commit, message.as_deref())?),
             Job::Push => JobOutput::Pushed(flow::push(ctx)?),
             Job::OpenGit => {
                 crate::cli::open_git(ctx, &self.config)?;
@@ -711,14 +849,18 @@ impl App {
     /// Continue a flow after its job ran.
     pub fn finish(&mut self, job: Job, result: Result<JobOutput>) {
         self.refresh();
+        self.modal_scroll = 0;
         let output = match result {
             Ok(output) => output,
             Err(error) => {
                 let title = match job {
-                    Job::Run(Request { build: true, .. }) => "Build failed — nothing changed",
+                    Job::Run(Request { build: true, .. }) => {
+                        "Build failed — the system is unchanged"
+                    }
                     Job::Run(_) => "Update failed",
                     Job::Activate(..) => "Activation failed",
                     Job::Commit { .. } => "Commit failed",
+                    Job::Restore { .. } => "The configuration was not brought back",
                     Job::Push => "Push failed",
                     Job::Fetch(_) | Job::FetchOnly => "Fetch failed",
                     Job::Pull(_) | Job::PullOnly => "Pull failed",
@@ -750,7 +892,8 @@ impl App {
             (Job::Fetch(request) | Job::Pull(request), _) => self.after_sync(request),
             (Job::Track(request, _), _) => self.pending = Some(Job::Run(request)),
             (Job::Run(request), JobOutput::Built(built)) => {
-                self.last_built = Some(built.clone());
+                // Describes the files for a commit message, so only when built from them.
+                self.last_built = (built.source == Source::WorkingTree).then(|| built.clone());
                 self.modal = Some(Modal::Review(Review {
                     built,
                     mode: request.mode,
@@ -773,18 +916,24 @@ impl App {
             }
             (Job::Activate(built, mode), _) => {
                 self.toast(format!("{} — {} done", built.target.display(), mode.verb()));
-                let activated = Some(built.path.clone());
-                let changes = built.lock_changes.clone();
-                if built.rev.is_none() {
-                    self.offer_commit(CommitScope::All, activated, &changes);
+                if built.source == Source::WorkingTree {
+                    let activated = Some(built.path.clone());
+                    self.offer_commit(CommitScope::All, activated, &built.lock_changes);
+                } else if mode != Activation::Test {
+                    self.follow_back(&built.source);
                 }
             }
             (Job::Commit { .. }, JobOutput::Committed(Some(head))) => {
-                self.toast(format!(
-                    "Committed {}",
-                    head.chars().take(7).collect::<String>()
-                ));
+                self.last_built = None;
+                self.toast(format!("Committed {}", git::short(&head)));
                 self.offer_push();
+            }
+            (Job::Restore { label, message, .. }, JobOutput::Committed(head)) => {
+                self.last_built = None;
+                self.toast(format!("The configuration is back at {label}"));
+                if message.is_some() && head.is_some() {
+                    self.offer_push();
+                }
             }
             (Job::Commit { .. }, _) => self.toast("Nothing to commit"),
             (Job::Push, JobOutput::Pushed(true)) => self.toast("Pushed"),
@@ -831,13 +980,82 @@ impl App {
         if key.kind != crossterm::event::KeyEventKind::Press {
             return;
         }
-        if let Some(modal) = self.modal.take() {
-            self.toast = None;
-            self.handle_modal_key(modal, key);
+        if self
+            .modal
+            .as_ref()
+            .is_some_and(|modal| Self::scrolls(modal) && !Self::answers(modal, key.code))
+            && let Some(position) = self.scrolled(&key)
+        {
+            self.modal_scroll = position;
             return;
         }
         self.toast = None;
+        if let Some(modal) = self.modal.take() {
+            let position = std::mem::take(&mut self.modal_scroll);
+            let was_confirm = matches!(modal, Modal::Confirm(_));
+            self.handle_modal_key(modal, key);
+            // A key without a meaning leaves the question and its position alone.
+            if was_confirm && self.modal.is_some() {
+                self.modal_scroll = position;
+            }
+            return;
+        }
         self.handle_main_key(key);
+    }
+
+    /// Dialogs that show text which may be longer than the terminal.
+    const fn scrolls(modal: &Modal) -> bool {
+        matches!(
+            modal,
+            Modal::Confirm(_) | Modal::LockReview(_) | Modal::Message { .. } | Modal::Help
+        )
+    }
+
+    /// Keys a dialog waits for win over navigation, whatever the key bindings say.
+    const fn answers(modal: &Modal, code: KeyCode) -> bool {
+        match modal {
+            Modal::Confirm(_) => matches!(
+                code,
+                KeyCode::Char('y' | 'Y' | 'n' | 'N' | 'q') | KeyCode::Enter | KeyCode::Esc
+            ),
+            Modal::LockReview(_) => matches!(
+                code,
+                KeyCode::Char('s' | 'c' | 'q') | KeyCode::Enter | KeyCode::Esc
+            ),
+            _ => false,
+        }
+    }
+
+    /// Where a navigation key moves the text of the open dialog; None for other keys.
+    fn scrolled(&self, key: &KeyEvent) -> Option<usize> {
+        let kb = &self.config.keybindings;
+        let limit = self.modal_limit.get();
+        let position = self.modal_scroll.min(limit);
+        let next = if kb.is_down(key) {
+            position.saturating_add(1)
+        } else if kb.is_up(key) {
+            position.saturating_sub(1)
+        } else if kb.is_page_down(key) {
+            position.saturating_add(10)
+        } else if kb.is_page_up(key) {
+            position.saturating_sub(10)
+        } else if kb.is_home(key) {
+            0
+        } else if kb.is_end(key) {
+            limit
+        } else {
+            return None;
+        };
+        Some(next.min(limit))
+    }
+
+    fn scroll_detail(&mut self, delta: isize) {
+        let limit = self.detail_limit.get();
+        self.detail_scroll = self
+            .detail_scroll
+            .min(limit)
+            .saturating_add_signed(delta)
+            .min(limit);
     }
 
     fn move_cursor(&mut self, delta: isize) {
@@ -909,7 +1127,6 @@ impl App {
 
     fn handle_main_key(&mut self, key: KeyEvent) {
         let kb = self.config.keybindings.clone();
-        let page = 10;
         if kb.is_quit(&key) {
             self.should_quit = true;
             return;
@@ -927,15 +1144,10 @@ impl App {
             return self.move_cursor(isize::MAX / 2);
         }
         if kb.is_page_down(&key) {
-            self.detail_scroll = self
-                .detail_scroll
-                .saturating_add(page)
-                .min(self.detail.len().saturating_sub(1));
-            return;
+            return self.scroll_detail(10);
         }
         if kb.is_page_up(&key) {
-            self.detail_scroll = self.detail_scroll.saturating_sub(page);
-            return;
+            return self.scroll_detail(-10);
         }
         if kb.is_select(&key) {
             return self.select_item();
@@ -949,14 +1161,9 @@ impl App {
                     self.select_section(*section);
                 }
             }
-            KeyCode::Char('J') => {
-                self.detail_scroll = self
-                    .detail_scroll
-                    .saturating_add(1)
-                    .min(self.detail.len().saturating_sub(1));
-            }
-            KeyCode::Char('K') => self.detail_scroll = self.detail_scroll.saturating_sub(1),
-            KeyCode::Char('?') => self.modal = Some(Modal::Help(0)),
+            KeyCode::Char('J') => self.scroll_detail(1),
+            KeyCode::Char('K') => self.scroll_detail(-1),
+            KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::Char('s') => self.rebuild(Some(Activation::Switch)),
             KeyCode::Char('b') => self.rebuild(Some(Activation::Boot)),
             KeyCode::Char('t') => self.rebuild(Some(Activation::Test)),
@@ -1034,6 +1241,7 @@ impl App {
             CardAction::ShowUpdates => self.select_section(Section::Updates),
             CardAction::Clean => self.start_clean(),
             CardAction::Doctor => self.pending = Some(Job::Doctor),
+            CardAction::Restore(commit) => self.offer_restore(&commit, &git::short(&commit)),
             CardAction::UseTarget(target) => {
                 self.toast(format!("Managing {}", target.display()));
                 self.ctx.target = target;
@@ -1110,8 +1318,6 @@ impl App {
                     self.modal = Some(Modal::Review(review));
                     return;
                 }
-                let activatable =
-                    !review.built.is_identical() || review.mode == Some(Activation::Boot);
                 let mode = match key.code {
                     KeyCode::Enter | KeyCode::Char('y') => review.mode,
                     KeyCode::Char('s') => Some(Activation::Switch),
@@ -1124,22 +1330,30 @@ impl App {
                     _ => None,
                 };
                 if let Some(mode) = mode {
-                    if activatable || mode == Activation::Boot {
-                        self.pending = Some(Job::Activate(review.built, mode));
-                    } else {
+                    if review.built.nothing_to_do(mode) {
                         self.toast("Already active — nothing to do");
+                        // The files may still be ahead of a generation that is in use.
+                        if mode != Activation::Test {
+                            self.follow_back(&review.built.source);
+                        }
+                    } else {
+                        self.pending = Some(Job::Activate(review.built, mode));
                     }
                     return;
                 }
+                let limit = self.modal_limit.get();
+                review.scroll = review.scroll.min(limit);
                 match key.code {
                     KeyCode::Char('/') => review.filtering = true,
                     KeyCode::Down | KeyCode::Char('j') => {
-                        review.scroll = review.scroll.saturating_add(1);
+                        review.scroll = review.scroll.saturating_add(1).min(limit);
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
                         review.scroll = review.scroll.saturating_sub(1);
                     }
-                    KeyCode::PageDown => review.scroll = review.scroll.saturating_add(10),
+                    KeyCode::PageDown => {
+                        review.scroll = review.scroll.saturating_add(10).min(limit);
+                    }
                     KeyCode::PageUp => review.scroll = review.scroll.saturating_sub(10),
                     KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q' | 'n') => return,
                     _ => {}
@@ -1239,19 +1453,8 @@ impl App {
                     cursor,
                 });
             }
-            Modal::Message { .. } => {}
-            Modal::Help(scroll) => {
-                let next = if kb.is_down(&key) {
-                    Some(scroll.saturating_add(1))
-                } else if kb.is_up(&key) {
-                    Some(scroll.saturating_sub(1))
-                } else {
-                    None
-                };
-                if let Some(next) = next {
-                    self.modal = Some(Modal::Help(next));
-                }
-            }
+            // Any other key closes these; scrolling is handled before.
+            Modal::Message { .. } | Modal::Help => {}
         }
     }
 }

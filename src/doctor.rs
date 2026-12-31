@@ -110,7 +110,7 @@ fn rebuild_check() -> Check {
         Check::ok("nixos-rebuild activates the reviewed build (--store-path)")
     } else {
         Check::warn("nixos-rebuild has no --store-path")
-            .with("Activation re-evaluates the flake; the result is the same, only slower.")
+            .with("Flaker sets the system profile and activates the reviewed build itself.")
     }
 }
 

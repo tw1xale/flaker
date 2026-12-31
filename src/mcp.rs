@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use crate::actions::lock::{self, LockedInput};
 use crate::actions::nix::{self, ClosureDiffItem, DiffKind};
 use crate::actions::search::{self, Scope};
-use crate::actions::{FlakeContext, Overrides, git};
+use crate::actions::{FlakeContext, Overrides, TargetKind, git};
 use crate::config::Config;
 use crate::dashboard::{self, Facts, Tone};
 
@@ -182,7 +182,7 @@ impl<'a> Server<'a> {
                 search_tool(ctx, scope, query, flag("local"))
             }
             "cache_check" => cache_check(ctx, text("commit")),
-            "build" => build(ctx, text("commit")),
+            "build" => build(ctx, self.config, text("commit")),
             _ => bail!("Unknown tool {name}"),
         }
     }
@@ -239,6 +239,8 @@ impl<'a> Server<'a> {
             journal: &journal,
             repo: repo.as_ref(),
             targets: &targets,
+            running: nix::current_closure(ctx.target.kind),
+            default: nix::default_closure(ctx.target.kind),
         });
         let attention: Vec<Value> = cards
             .iter()
@@ -266,7 +268,7 @@ impl<'a> Server<'a> {
                 "changes": repo.changes.iter().map(|c| format!("{} {}", c.code, c.path)).collect::<Vec<_>>(),
             })),
             "cards": attention,
-            "apply": apply_commands(ctx),
+            "apply": apply_commands(ctx, self.config, None),
         })
     }
 }
@@ -290,15 +292,58 @@ const fn tone(tone: Tone) -> &'static str {
     }
 }
 
+/// Quote a word for the shell the person pastes the command into.
+fn shell_word(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/-._+:=,%".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
 /// What the person runs to apply; agents hand these over instead of running them.
-fn apply_commands(ctx: &FlakeContext) -> Value {
-    let dir = ctx.flake_dir.display();
-    json!({
-        "switch": format!("flaker -f {dir} switch"),
-        "until_reboot": format!("flaker -f {dir} test"),
-        "next_boot": format!("flaker -f {dir} boot"),
-        "update_inputs": format!("flaker -f {dir} update"),
-    })
+/// They select the same configuration, commit and nix arguments as this server does.
+fn apply_commands(ctx: &FlakeContext, config: &Config, commit: Option<&str>) -> Value {
+    let mut flaker = format!("flaker -f {}", shell_word(&ctx.flake_ref));
+    let home = ctx.target.kind == TargetKind::Home;
+    let usual = if home {
+        crate::actions::pick_home(&ctx.home_configs)
+    } else {
+        Some(crate::actions::pick_host(&ctx.nixos_hosts))
+    };
+    if home {
+        flaker.push_str(" --home");
+    }
+    if usual.as_deref() != Some(ctx.target.name.as_str()) {
+        flaker.push_str(&format!(" -H {}", shell_word(&ctx.target.name)));
+    }
+    // The configuration file applies to the person's command as well.
+    let mut extra = String::new();
+    if let Some(args) = ctx.nix_args.get(config.general.nix_args.len()..)
+        && !args.is_empty()
+    {
+        extra.push_str(" --");
+        for arg in args {
+            extra.push_str(&format!(" {}", shell_word(arg)));
+        }
+    }
+    let rev = commit
+        .map(|commit| format!(" --rev {}", shell_word(commit)))
+        .unwrap_or_default();
+    let mut commands = json!({
+        "switch": format!("{flaker} switch{rev}{extra}"),
+        "update_inputs": format!("{flaker} update{extra}"),
+    });
+    if !home && let Some(commands) = commands.as_object_mut() {
+        for (name, mode) in [("until_reboot", "test"), ("next_boot", "boot")] {
+            commands.insert(
+                name.to_string(),
+                json!(format!("{flaker} {mode}{rev}{extra}")),
+            );
+        }
+    }
+    commands
 }
 
 fn generations(ctx: &FlakeContext) -> Value {
@@ -314,6 +359,7 @@ fn generations(ctx: &FlakeContext) -> Value {
                 "created": generation.created,
                 "current": generation.current,
                 "booted": generation.booted,
+                "same_as": generation.same_as,
                 "nixos_version": generation.version,
                 "kernel": generation.kernel,
                 "store_path": generation.store_path,
@@ -420,8 +466,20 @@ fn search_tool(ctx: &FlakeContext, scope: Scope, query: &str, local: bool) -> Re
     Ok(json!({"results": hits, "notes": found.notes}))
 }
 
+/// The full hash Nix needs for a commit named any way Git understands.
+fn full_commit(ctx: &FlakeContext, commit: Option<&str>) -> Result<Option<String>> {
+    let Some(commit) = commit else {
+        return Ok(None);
+    };
+    if !ctx.is_git {
+        bail!("The configuration is not a Git checkout, so it has no commits");
+    }
+    git::resolve(&ctx.flake_dir, commit).map(Some)
+}
+
 fn cache_check(ctx: &FlakeContext, commit: Option<&str>) -> Result<Value> {
-    let plan = nix::dry_run(ctx, &ctx.target, commit)?;
+    let commit = full_commit(ctx, commit)?;
+    let plan = nix::dry_run(ctx, &ctx.target, commit.as_deref())?;
     Ok(json!({
         "compiled_here": plan.packages(),
         "derivations_to_build": plan.build.len(),
@@ -489,8 +547,9 @@ fn change(item: &ClosureDiffItem) -> Value {
     })
 }
 
-fn build(ctx: &FlakeContext, commit: Option<&str>) -> Result<Value> {
-    let path = quiet_build(ctx, commit)?;
+fn build(ctx: &FlakeContext, config: &Config, commit: Option<&str>) -> Result<Value> {
+    let commit = full_commit(ctx, commit)?;
+    let path = quiet_build(ctx, commit.as_deref())?;
     let before = nix::current_closure(ctx.target.kind);
     let diff = before
         .as_deref()
@@ -504,25 +563,15 @@ fn build(ctx: &FlakeContext, commit: Option<&str>) -> Result<Value> {
         Some(Err(error)) => (None, None, vec![json!({"error": format!("{error:#}")})]),
         None => (None, None, Vec::new()),
     };
-    let mut apply = apply_commands(ctx);
-    if let Some(commit) = commit
-        && let Some(object) = apply.as_object_mut()
-    {
-        // From a commit, only the history view of the TUI activates it.
-        object.insert(
-            "note".to_string(),
-            json!(format!(
-                "built from commit {commit}; apply it from History in `flaker` (o)"
-            )),
-        );
-    }
     Ok(json!({
         "store_path": path,
         "target": ctx.target.display(),
         "identical_to_running": identical,
         "closure_size": size,
         "changes": items,
-        "apply": apply,
+        "boot_default": nix::is_default(ctx.target.kind, &path),
+        "commit": commit,
+        "apply": apply_commands(ctx, config, commit.as_deref()),
         "applied": false,
     }))
 }
@@ -532,7 +581,7 @@ fn tools() -> Vec<Value> {
     let commit = json!({
         "type": "object",
         "properties": {
-            "commit": {"type": "string", "description": "Build this Git commit instead of the working tree"}
+            "commit": {"type": "string", "description": "Use this Git commit (hash, short hash, HEAD~1, tag) instead of the working tree"}
         }
     });
     let read_only = json!({"readOnlyHint": true, "openWorldHint": false});
@@ -640,6 +689,44 @@ mod tests {
             .collect();
         assert!(names.contains(&"build") && names.contains(&"status"));
         assert!(!names.iter().any(|name| name.contains("switch")));
+    }
+
+    #[test]
+    fn apply_commands_select_what_the_server_works_on() {
+        use crate::actions::Target;
+        let mut config = Config::default();
+        config.general.nix_args = vec!["--show-trace".to_string()];
+        let mut ctx = FlakeContext {
+            flake_dir: PathBuf::from("/etc/nixos"),
+            flake_ref: "/etc/nixos".to_string(),
+            nixos_hosts: vec!["only".to_string()],
+            home_configs: vec!["me@box".to_string()],
+            target: Target::nixos("only"),
+            is_git: true,
+            needs_sudo: false,
+            nix_args: config.general.nix_args.clone(),
+        };
+        let commands = apply_commands(&ctx, &config, None);
+        assert_eq!(commands["switch"], "flaker -f /etc/nixos switch");
+        assert_eq!(commands["until_reboot"], "flaker -f /etc/nixos test");
+
+        ctx.target = Target::nixos("other");
+        ctx.nix_args.push("--impure".to_string());
+        assert_eq!(
+            apply_commands(&ctx, &config, Some("abc"))["switch"],
+            "flaker -f /etc/nixos -H other switch --rev abc -- --impure"
+        );
+
+        ctx.flake_ref = "/home/me/my nixos".to_string();
+        ctx.target = Target::home("me@box");
+        ctx.nix_args.pop();
+        let commands = apply_commands(&ctx, &config, None);
+        assert_eq!(
+            commands["switch"],
+            "flaker -f '/home/me/my nixos' --home switch"
+        );
+        assert!(commands.get("next_boot").is_none());
+        assert_eq!(shell_word("it's"), r"'it'\''s'");
     }
 
     #[test]

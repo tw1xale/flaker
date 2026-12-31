@@ -75,8 +75,10 @@ impl GeneralConfig {
     /// Editor command line from the config or the environment.
     pub fn editor_command(&self) -> Vec<String> {
         let configured = if self.editor.trim().is_empty() {
-            std::env::var("VISUAL")
-                .or_else(|_| std::env::var("EDITOR"))
+            ["VISUAL", "EDITOR"]
+                .iter()
+                .filter_map(|name| std::env::var(name).ok())
+                .find(|command| !command.trim().is_empty())
                 .unwrap_or_default()
         } else {
             self.editor.clone()

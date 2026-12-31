@@ -7,6 +7,7 @@ mod diagnose;
 mod doctor;
 mod flow;
 mod mcp;
+mod sigpipe;
 mod state;
 mod term;
 #[cfg(test)]
@@ -67,23 +68,9 @@ fn restore_terminal() -> Result<()> {
     Ok(())
 }
 
-/// Exit quietly when output is piped into e.g. `head`, like other Unix tools.
-fn default_sigpipe() {
-    const SIGPIPE: i32 = 13;
-    const SIG_DFL: usize = 0;
-    // SAFETY: signal(2) with SIG_DFL installs no Rust code as a handler; it only
-    // restores the default disposition that Rust's runtime replaced with SIG_IGN.
-    unsafe extern "C" {
-        fn signal(signum: i32, handler: usize) -> usize;
-    }
-    // SAFETY: see above; called once at startup before any threads exist.
-    unsafe {
-        signal(SIGPIPE, SIG_DFL);
-    }
-}
-
 fn main() {
-    default_sigpipe();
+    // Exit quietly when output is piped into e.g. `head`, like other Unix tools.
+    sigpipe::end_quietly();
     if let Err(error) = run() {
         term::error(&format!("{error:#}"));
         std::process::exit(1);
@@ -190,6 +177,215 @@ mod tests {
         app
     }
 
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// A configuration with two commits; returns the hash of the first.
+    fn app_with_history() -> (crate::test_support::TempDir, App, String) {
+        let dir = crate::test_support::TempDir::new();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.name", "T"),
+            ("user.email", "t@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&dir, &["config", key, value]);
+        }
+        for title in ["old", "new"] {
+            std::fs::write(dir.join("flake.nix"), title).unwrap();
+            git(&dir, &["add", "-A"]);
+            git(&dir, &["commit", "-q", "-m", title]);
+        }
+        let old = git(&dir, &["rev-parse", "HEAD~1"]);
+        let mut config = crate::config::Config::default();
+        config.git.commit = crate::config::Policy::Ask;
+        let ctx = FlakeContext {
+            flake_dir: dir.to_path_buf(),
+            flake_ref: dir.display().to_string(),
+            nixos_hosts: vec!["box".to_string()],
+            home_configs: Vec::new(),
+            target: Target::nixos("box"),
+            is_git: true,
+            needs_sudo: false,
+            nix_args: Vec::new(),
+        };
+        let app = App::new(config, ctx);
+        (dir, app, old)
+    }
+
+    fn generation(app: &App, commit: Option<&str>) -> Box<crate::flow::Built> {
+        Box::new(crate::flow::Built {
+            target: app.ctx.target.clone(),
+            path: std::path::PathBuf::from("/nix/store/old"),
+            source: crate::flow::Source::Generation {
+                number: 41,
+                commit: commit.map(str::to_string),
+            },
+            diff: Err("not compared".to_string()),
+            lock_changes: Vec::new(),
+            is_default: false,
+            brings_back: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn going_back_offers_to_bring_the_configuration_along() {
+        use crate::actions::nix::Activation;
+        use crate::app::{Job, JobOutput};
+        let (dir, mut app, old) = app_with_history();
+        let head = git(&dir, &["rev-parse", "HEAD"]);
+        let activated =
+            |app: &App, commit| Job::Activate(generation(app, commit), Activation::Switch);
+
+        let job = activated(&app, Some(&old));
+        app.finish(job, Ok(JobOutput::Done));
+        let screen = render(&app, 100, 30);
+        assert!(
+            screen.contains("Bring the configuration back too?"),
+            "{screen}"
+        );
+        assert!(screen.contains(&format!("{} new", &head[..7])), "{screen}");
+        // Declining leaves everything alone.
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.pending.is_none() && app.modal.is_none());
+        assert_eq!(git(&dir, &["rev-parse", "HEAD"]), head);
+
+        // Accepting makes a commit on top.
+        let job = activated(&app, Some(&old));
+        app.finish(job, Ok(JobOutput::Done));
+        press(&mut app, KeyCode::Char('y'));
+        let job = app.pending.take().unwrap();
+        let output = app.run_job(&job);
+        app.finish(job, output);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("flake.nix")).unwrap(),
+            "old"
+        );
+        assert_eq!(git(&dir, &["rev-parse", "HEAD~1"]), head);
+        assert!(app.modal.is_none(), "there is no remote to push to");
+
+        // Trying a generation until the next reboot says nothing about the files.
+        let job = Job::Activate(generation(&app, Some(&head)), Activation::Test);
+        app.finish(job, Ok(JobOutput::Done));
+        assert!(app.modal.is_none());
+
+        // Uncommitted work is named, not overwritten.
+        std::fs::write(dir.join("flake.nix"), "unsaved").unwrap();
+        let job = activated(&app, Some(&head));
+        app.finish(job, Ok(JobOutput::Done));
+        assert!(matches!(app.modal, Some(Modal::Message { .. })));
+        assert!(render(&app, 100, 30).contains("flake.nix"));
+        press(&mut app, KeyCode::Esc);
+
+        let job = activated(&app, None);
+        app.finish(job, Ok(JobOutput::Done));
+        assert!(render(&app, 100, 30).contains("No commit describes generation 41"));
+    }
+
+    #[test]
+    fn a_running_build_is_still_switched_to_when_the_next_boot_would_drop_it() {
+        use crate::actions::nix::{Activation, SystemClosureDiff};
+        use crate::app::{Job, Review};
+        let mut app = app();
+        let review = |app: &App, is_default| {
+            let mut built = generation(app, None);
+            built.source = crate::flow::Source::WorkingTree;
+            built.diff = Ok(SystemClosureDiff {
+                items: Vec::new(),
+                is_identical_closure: true,
+                size: None,
+            });
+            built.is_default = is_default;
+            Modal::Review(Review {
+                built,
+                mode: Some(Activation::Switch),
+                scroll: 0,
+                filter: tui_input::Input::default(),
+                filtering: false,
+            })
+        };
+        app.modal = Some(review(&app, true));
+        press(&mut app, KeyCode::Char('s'));
+        assert!(app.pending.is_none());
+        app.modal = Some(review(&app, false));
+        assert!(render(&app, 120, 30).contains("until the next reboot"));
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(
+            app.pending,
+            Some(Job::Activate(_, Activation::Switch))
+        ));
+    }
+
+    #[test]
+    fn long_messages_scroll_to_their_last_line() {
+        let mut app = app();
+        let mut text: Vec<String> = (0..60).map(|n| format!("line {n}")).collect();
+        text.push(format!("{} the-end", "word ".repeat(60)));
+        app.modal = Some(Modal::Message {
+            title: "Build failed".to_string(),
+            text: text.join("\n"),
+            error: true,
+        });
+        let first = render(&app, 80, 24);
+        assert!(first.contains("line 0") && !first.contains("the-end"));
+        press(&mut app, KeyCode::Down);
+        assert!(!render(&app, 80, 24).contains("line 0 "));
+        press(&mut app, KeyCode::End);
+        assert!(render(&app, 80, 24).contains("the-end"));
+        // Moving on past the end does not have to be undone key by key.
+        for _ in 0..50 {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::PageUp);
+        assert!(!render(&app, 80, 24).contains("the-end"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.modal_scroll, 0);
+    }
+
+    #[test]
+    fn an_update_continues_when_the_remote_is_unreachable() {
+        use crate::app::{Job, Request};
+        let (dir, mut app, _) = app_with_history();
+        let gone = dir.join("gone");
+        git(
+            &dir,
+            &["remote", "add", "origin", &gone.display().to_string()],
+        );
+        git(&dir, &["config", "branch.main.remote", "origin"]);
+        git(&dir, &["config", "branch.main.merge", "refs/heads/main"]);
+        git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let request = Request {
+            update: Some(Vec::new()),
+            build: false,
+            mode: None,
+            rev: None,
+        };
+        assert!(app.run_job(&Job::FetchOnly).is_err());
+        let job = Job::Fetch(request);
+        let output = app.run_job(&job);
+        app.finish(job, output);
+        assert!(matches!(app.pending, Some(Job::Run(_))));
+    }
+
+    #[test]
+    fn home_manager_cannot_be_built_for_the_next_boot() {
+        let mut app = app();
+        app.ctx.target = Target::home("me@box");
+        press(&mut app, KeyCode::Char('b'));
+        assert!(app.pending.is_none());
+        assert!(app.toast.is_some());
+    }
+
     fn press(app: &mut App, code: KeyCode) {
         app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
@@ -242,7 +438,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.ctx.target, Target::home("me@box"));
         press(&mut app, KeyCode::Char('?'));
-        assert!(matches!(app.modal, Some(Modal::Help(_))));
+        assert!(matches!(app.modal, Some(Modal::Help)));
         press(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none());
         press(&mut app, KeyCode::Char('q'));

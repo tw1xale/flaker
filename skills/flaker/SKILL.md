@@ -28,7 +28,8 @@ configuration, edits files or uses sudo.
 ## Other tools
 
 - `doctor`: health checks with fix hints (failed units, tokens, disk, links).
-- `generations`: history with the commit and package changes of each.
+- `generations`: history with the commit and package changes of each; `same_as`
+  names the earlier generation a rollback went back to.
 - `inputs`: flake inputs and their age. Updating them changes `flake.lock`;
   suggest `apply.update_inputs` to the person.
 - `software`: installed packages by group; `kind` filters, e.g. `fonts`.
@@ -39,5 +40,9 @@ configuration, edits files or uses sudo.
 - A failed build returns the end of the log plus hints, such as an untracked
   file, a hash mismatch, an unfree package or a GitHub rate limit.
 - `build` with `commit` builds a past commit without touching the working tree.
+- When `status` says the system went back but the configuration did not, the
+  next switch applies the undone commits again. Ask the person which one they
+  want before editing: `flaker restore` brings the files back, a switch applies
+  the newer configuration.
 - Configuration in a root-owned directory such as `/etc/nixos` can be read and
   built, but editing it needs the person's permission and sudo.

@@ -1,10 +1,9 @@
 //! Searching packages and options: search.nixos.org first, the flake's own inputs as fallback.
 use crate::actions::lock::{Lock, LockedInput};
-use crate::actions::{FlakeContext, find_program, run_silent};
+use crate::actions::{FlakeContext, find_program, run_silent, run_silent_with_input};
 use anyhow::{Context, Result, bail};
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// What a search looks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -99,20 +98,11 @@ fn curl(url: &str, body: Option<&str>) -> Result<String> {
     if body.is_some() {
         cmd.args(["--data-binary", "@-"]);
     }
-    cmd.stdin(if body.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("Failed to start curl")?;
-    if let (Some(body), Some(mut stdin)) = (body, child.stdin.take()) {
-        stdin
-            .write_all(body.as_bytes())
-            .context("Cannot send the search query")?;
+    let output = match body {
+        Some(body) => run_silent_with_input(&mut cmd, body),
+        None => run_silent(&mut cmd),
     }
-    let output = child.wait_with_output().context("curl failed")?;
+    .context("curl failed")?;
     if !output.status.success() {
         bail!(
             "search.nixos.org: {}",
